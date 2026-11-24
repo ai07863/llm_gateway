@@ -15,6 +15,10 @@ type ResponsesRequest struct {
 	Model  string
 	Stream bool
 	Raw    []byte
+	// SessionID / ConversationID are forwarded as the session_id and
+	// conversation_id headers the Codex backend uses for conversation affinity.
+	SessionID      string
+	ConversationID string
 }
 
 type ResponsesResult struct {
@@ -26,7 +30,11 @@ type ResponsesResult struct {
 }
 
 type ResponsesChunk struct {
-	Raw              string
+	Raw string
+	// Final carries the terminal event's full response object when the upstream
+	// reports one, so non-streaming callers can aggregate a streamed answer.
+	Final json.RawMessage
+
 	Done             bool
 	PromptTokens     int
 	CompletionTokens int

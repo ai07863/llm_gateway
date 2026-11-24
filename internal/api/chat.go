@@ -19,6 +19,11 @@ type StatusError struct {
 func (e *StatusError) Error() string { return e.Msg }
 
 func writeError(c *gin.Context, err error) {
+	if errors.Is(err, provider.ErrUnsupported) {
+		// e.g. a subscription model asked for through /v1/chat/completions.
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "unsupported_endpoint"}})
+		return
+	}
 	var statusErr *StatusError
 	if errors.As(err, &statusErr) {
 		c.JSON(statusErr.Status, gin.H{"error": gin.H{"message": statusErr.Msg}})

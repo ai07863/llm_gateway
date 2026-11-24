@@ -283,6 +283,40 @@ Codex 0.166 可以直接使用 Responses 协议：在 `~/.codex/config.toml` 中
 
 接入后，你的多个 AI 项目都只需指向这一个网关，无需各自保存 provider 的 key；成本、预算、缓存与故障转移都由网关统一处理。
 
+## ChatGPT 订阅后端（自用）
+
+除了按 token 计费的 API key provider，网关还能挂一个 **ChatGPT 订阅**后端：用 `codex login` 得到的
+access token 走 `https://chatgpt.com/backend-api/codex/responses`，把订阅额度接进同一个入口。
+
+```dotenv
+CHATGPT_ACCESS_TOKEN=<codex 登录后的 access token>
+CHATGPT_MODEL=gpt-5-codex
+CHATGPT_MODELS=gpt-5,gpt-5.1-codex
+```
+
+行为约定：
+
+- 该 provider **只实现 `/v1/responses`**；`/v1/chat/completions` 打到订阅模型会直接返回 400，
+  既不做协议翻译，也不会在 failover 里悄悄换成付费 provider。
+- 上游只支持 SSE，所以非流式 `/v1/responses` 请求会由网关**内部聚合**流式结果后返回完整 JSON。
+- 请求会自动补 `chatgpt-account-id`（从 token 的 JWT claim 解析，可用 `CHATGPT_ACCOUNT_ID` 覆盖）、
+  `originator: codex_cli_rs`、`OpenAI-Beta`、`store:false`，并强制 `stream:true`；
+  客户端的 `session_id` / `conversation_id` 头会原样转发。
+- 用量按 **0 成本** 记账（token 数照记），且不受 `BUDGET_MONTHLY_LIMIT` 的降级/拦截影响——
+  包月额度不按 token 计费，把它算进月度花费会让预算判断失真。
+- 订阅额度耗尽（429 `usage_limit_reached`）**不重试、不自动切到付费 provider**，直接返回错误：
+  静默回退会替你花钱。
+
+Codex 侧配置（`~/.codex/config.toml`）：
+
+```toml
+[model_providers.subscription]
+name = "subscription"
+base_url = "http://localhost:8090/v1"
+wire_api = "responses"
+env_key = "GATEWAY_TOKEN"   # 网关自己的鉴权 token，不是 ChatGPT 的
+```
+
 ## 测试与验收
 
 ```bash

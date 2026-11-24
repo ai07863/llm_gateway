@@ -190,3 +190,52 @@ func TestLoadAdditionalModels(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadChatGPTProvider(t *testing.T) {
+	dir := t.TempDir()
+	writeDotEnv(t, dir, "CHATGPT_ACCESS_TOKEN=tok-123\nCHATGPT_ACCOUNT_ID=acct-1\nCHATGPT_MODELS=gpt-5,gpt-5.1-codex\n")
+	clearEnv(t, "GATEWAY_TOKEN", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY",
+		"CHATGPT_ACCESS_TOKEN", "CHATGPT_ACCOUNT_ID", "CHATGPT_MODELS", "CHATGPT_MODEL")
+	chdir(t, dir)
+
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(s.Providers) != 1 {
+		t.Fatalf("want exactly the chatgpt provider, got %+v", s.Providers)
+	}
+	p := s.Providers[0]
+	if p.Name != "chatgpt" || p.Kind != "chatgpt" {
+		t.Fatalf("want chatgpt provider, got name=%q kind=%q", p.Name, p.Kind)
+	}
+	if !p.Subscription {
+		t.Fatal("chatgpt provider must be marked as a subscription plan")
+	}
+	if p.BaseURL != "https://chatgpt.com/backend-api/codex" {
+		t.Fatalf("unexpected default base url %q", p.BaseURL)
+	}
+	if p.APIKey != "tok-123" || p.AccountID != "acct-1" {
+		t.Fatalf("token/account not loaded: %+v", p)
+	}
+	if got := p.ModelList(); len(got) != 3 || got[0] != "gpt-5-codex" {
+		t.Fatalf("want default model first plus extras, got %v", got)
+	}
+}
+
+func TestLoadSkipsChatGPTWithoutToken(t *testing.T) {
+	dir := t.TempDir()
+	writeDotEnv(t, dir, "")
+	clearEnv(t, "GATEWAY_TOKEN", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY", "CHATGPT_ACCESS_TOKEN")
+	chdir(t, dir)
+
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	for _, p := range s.Providers {
+		if p.Kind == "chatgpt" {
+			t.Fatalf("chatgpt provider must not appear without a token: %+v", p)
+		}
+	}
+}

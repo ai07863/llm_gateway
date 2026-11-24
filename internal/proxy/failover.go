@@ -36,6 +36,9 @@ func ChatWithFailover(ctx context.Context, targets []Target, req provider.ChatRe
 			return resp, tgt.Provider, nil
 		}
 		lastErr = err
+		if errors.Is(err, provider.ErrUnsupported) {
+			continue
+		}
 		if !provider.IsRetryable(err) {
 			return provider.ChatResponse{}, nil, err
 		}
@@ -61,6 +64,9 @@ func StreamWithFailover(ctx context.Context, targets []Target, req provider.Chat
 			return ch, tgt.Provider, nil
 		}
 		lastErr = err
+		if errors.Is(err, provider.ErrUnsupported) {
+			continue
+		}
 		if !provider.IsRetryable(err) {
 			return nil, nil, err
 		}

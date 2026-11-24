@@ -37,7 +37,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	models := make([]string, 0, len(s.Providers))
 	modelCandidates := make([]budget.Model, 0, len(s.Providers))
 	for _, pc := range s.Providers {
-		providers = append(providers, provider.NewOpenAICompat(pc))
+		providers = append(providers, provider.New(pc))
 		for _, model := range pc.ModelList() {
 			models = append(models, model)
 			if score, ok := pricing.Score(model); ok {
@@ -45,6 +45,26 @@ func NewRouter(s config.Settings) *gin.Engine {
 			}
 		}
 	}
+	// subscriptionModel reports whether model is served by a plan-billed provider;
+	// such requests are free at the margin, so the spend guard must not touch them.
+	subscriptionModel := func(model string) bool {
+		for _, pc := range s.Providers {
+			if pc.Subscription && pc.HasModel(model) {
+				return true
+			}
+		}
+		return false
+	}
+	// subscriptionProvider reports whether the named provider is plan-billed.
+	subscriptionProvider := func(name string) bool {
+		for _, pc := range s.Providers {
+			if pc.Name == name {
+				return pc.Subscription
+			}
+		}
+		return false
+	}
+
 	repo, err := usage.NewSQLite(s.DBPath)
 	if err != nil {
 		panic(err)
@@ -52,6 +72,17 @@ func NewRouter(s config.Settings) *gin.Engine {
 	if s.RetentionDays > 0 {
 		startRetention(repo, s.RetentionDays)
 	}
+	// budgetDecision applies the monthly spend guard, except for plan-billed models:
+	// subscription calls are prepaid by the plan, so counting them as spend would
+	// reject or degrade traffic the user already paid for.
+	budgetDecision := func(ctx context.Context, model string) budget.Decision {
+		if subscriptionModel(model) {
+			return budget.Allow
+		}
+		cost, _ := repo.MonthlyCost(ctx, usage.CurrentMonth())
+		return budget.Evaluate(cost, s.BudgetMonthlyLimit, s.BudgetSoftRatio)
+	}
+
 	registerModels(v1, models)
 	registerAdmin(v1, repo)
 	registerPricing(v1)
@@ -78,13 +109,19 @@ func NewRouter(s config.Settings) *gin.Engine {
 	}
 
 	recordUsage := func(model, providerName string, promptTokens, completionTokens int) {
+		// Plan-billed providers cost nothing per token, so recording a price
+		// would overstate spend and poison the monthly budget guard.
+		cost := 0.0
+		if !subscriptionProvider(providerName) {
+			cost = pricing.Cost(model, promptTokens, completionTokens)
+		}
 		publish(usage.Record{
 			ID:               newRequestID(),
 			Model:            model,
 			Provider:         providerName,
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
-			Cost:             pricing.Cost(model, promptTokens, completionTokens),
+			Cost:             cost,
 		})
 	}
 
@@ -144,8 +181,11 @@ func NewRouter(s config.Settings) *gin.Engine {
 					semanticVec = vec
 				}
 			}
-			cost, _ := repo.MonthlyCost(c.Request.Context(), usage.CurrentMonth())
-			switch budget.Evaluate(cost, s.BudgetMonthlyLimit, s.BudgetSoftRatio) {
+			if subscriptionModel(req.Model) {
+				m.Requests.WithLabelValues("unsupported", "400").Inc()
+				return provider.ChatResponse{}, fmt.Errorf("%w: model %s is served by a subscription provider that only speaks /v1/responses", provider.ErrUnsupported, req.Model)
+			}
+			switch budgetDecision(c.Request.Context(), req.Model) {
 			case budget.Reject:
 				m.Requests.WithLabelValues("budget", "429").Inc()
 				return provider.ChatResponse{}, &StatusError{Status: http.StatusTooManyRequests, Msg: "monthly budget exceeded"}
@@ -187,8 +227,11 @@ func NewRouter(s config.Settings) *gin.Engine {
 					return nil
 				}
 			}
-			cost, _ := repo.MonthlyCost(c.Request.Context(), usage.CurrentMonth())
-			switch budget.Evaluate(cost, s.BudgetMonthlyLimit, s.BudgetSoftRatio) {
+			if subscriptionModel(req.Model) {
+				m.Requests.WithLabelValues("unsupported", "400").Inc()
+				return fmt.Errorf("%w: model %s is served by a subscription provider that only speaks /v1/responses", provider.ErrUnsupported, req.Model)
+			}
+			switch budgetDecision(c.Request.Context(), req.Model) {
 			case budget.Reject:
 				m.Requests.WithLabelValues("budget", "429").Inc()
 				return &StatusError{Status: http.StatusTooManyRequests, Msg: "monthly budget exceeded"}
@@ -260,8 +303,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 
 	registerResponses(v1,
 		func(c *gin.Context, req provider.ResponsesRequest) (provider.ResponsesResult, error) {
-			cost, _ := repo.MonthlyCost(c.Request.Context(), usage.CurrentMonth())
-			switch budget.Evaluate(cost, s.BudgetMonthlyLimit, s.BudgetSoftRatio) {
+			switch budgetDecision(c.Request.Context(), req.Model) {
 			case budget.Reject:
 				m.Requests.WithLabelValues("budget", "429").Inc()
 				return provider.ResponsesResult{}, &StatusError{Status: http.StatusTooManyRequests, Msg: "monthly budget exceeded"}
@@ -288,8 +330,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			return res, nil
 		},
 		func(c *gin.Context, req provider.ResponsesRequest) error {
-			cost, _ := repo.MonthlyCost(c.Request.Context(), usage.CurrentMonth())
-			switch budget.Evaluate(cost, s.BudgetMonthlyLimit, s.BudgetSoftRatio) {
+			switch budgetDecision(c.Request.Context(), req.Model) {
 			case budget.Reject:
 				m.Requests.WithLabelValues("budget", "429").Inc()
 				return &StatusError{Status: http.StatusTooManyRequests, Msg: "monthly budget exceeded"}

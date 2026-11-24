@@ -1,0 +1,358 @@
+package provider
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"llm-gateway/internal/config"
+)
+
+// Defaults for the Codex-facing headers the ChatGPT subscription backend expects.
+const (
+	defaultChatGPTOriginator = "codex_cli_rs"
+	defaultChatGPTBeta       = "responses=experimental"
+)
+
+// chatGPTProvider serves the Responses API against the ChatGPT subscription
+// backend using a Codex OAuth access token. That backend only streams and never
+// persists responses, so non-streaming callers are served by aggregating the
+// terminal SSE event locally.
+type chatGPTProvider struct {
+	cfg          config.ProviderConfig
+	client       *http.Client
+	streamClient *http.Client
+	accountID    string
+	originator   string
+	beta         string
+}
+
+func NewChatGPT(cfg config.ProviderConfig) Provider {
+	// Same transport tuning as the API-key provider: keep the default pool and
+	// proxy handling, bound only the header wait. Reasoning models are slow to
+	// first token, so the non-streaming total budget is generous.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 60 * time.Second
+	p := &chatGPTProvider{
+		cfg:          cfg,
+		client:       &http.Client{Timeout: 10 * time.Minute, Transport: tr},
+		streamClient: &http.Client{Transport: tr.Clone()},
+		accountID:    cfg.AccountID,
+		originator:   cfg.Originator,
+		beta:         cfg.Beta,
+	}
+	if p.accountID == "" {
+		p.accountID = ChatGPTAccountID(cfg.APIKey)
+	}
+	if p.originator == "" {
+		p.originator = defaultChatGPTOriginator
+	}
+	if p.beta == "" {
+		p.beta = defaultChatGPTBeta
+	}
+	return p
+}
+
+func (p *chatGPTProvider) Name() string { return p.cfg.Name }
+
+// Chat is unsupported: the subscription backend only speaks the Responses API.
+func (p *chatGPTProvider) Chat(context.Context, ChatRequest) (ChatResponse, error) {
+	return ChatResponse{}, fmt.Errorf("%w: provider %s serves /v1/responses only", ErrUnsupported, p.cfg.Name)
+}
+
+func (p *chatGPTProvider) ChatStream(context.Context, ChatRequest) (<-chan StreamChunk, error) {
+	return nil, fmt.Errorf("%w: provider %s serves /v1/responses only", ErrUnsupported, p.cfg.Name)
+}
+
+// ChatGPTAccountID extracts chatgpt_account_id from a Codex OAuth access token.
+// The claim lives under "https://api.openai.com/auth"; a bare top-level claim is
+// accepted too. Returns "" when the token is opaque or the claim is absent, in
+// which case the provider simply omits the header and lets Codex supply it.
+func ChatGPTAccountID(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Auth struct {
+			AccountID string `json:"chatgpt_account_id"`
+		} `json:"https://api.openai.com/auth"`
+		AccountID string `json:"chatgpt_account_id"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	if claims.Auth.AccountID != "" {
+		return claims.Auth.AccountID
+	}
+	return claims.AccountID
+}
+
+// newRequest builds the upstream call, always as a stream because the backend
+// rejects non-streaming requests.
+func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest) (*http.Request, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(req.Raw, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]json.RawMessage{}
+	}
+	model, err := json.Marshal(req.Model)
+	if err != nil {
+		return nil, err
+	}
+	m["model"] = model
+	m["stream"] = json.RawMessage("true")
+	m["store"] = json.RawMessage("false")
+	body, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	url := strings.TrimRight(p.cfg.BaseURL, "/") + "/responses"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	h := httpReq.Header
+	h.Set("Content-Type", "application/json")
+	h.Set("Authorization", "Bearer "+p.cfg.APIKey)
+	h.Set("Accept", "text/event-stream")
+	h.Set("originator", p.originator)
+	h.Set("OpenAI-Beta", p.beta)
+	if p.accountID != "" {
+		h.Set("chatgpt-account-id", p.accountID)
+	}
+	if req.SessionID != "" {
+		h.Set("session_id", req.SessionID)
+	}
+	if req.ConversationID != "" {
+		h.Set("conversation_id", req.ConversationID)
+	}
+	return httpReq, nil
+}
+
+// Responses serves a non-streaming client by draining the upstream stream and
+// returning the terminal response object.
+func (p *chatGPTProvider) Responses(ctx context.Context, req ResponsesRequest) (ResponsesResult, error) {
+	ch, err := p.ResponsesStream(ctx, req)
+	if err != nil {
+		return ResponsesResult{}, err
+	}
+	var final json.RawMessage
+	var prompt, completion, total int
+	for chunk := range ch {
+		if len(chunk.Final) > 0 {
+			final = chunk.Final
+		}
+		if chunk.Done {
+			prompt, completion, total = chunk.PromptTokens, chunk.CompletionTokens, chunk.TotalTokens
+			if chunk.Err != nil {
+				return ResponsesResult{}, chunk.Err
+			}
+		}
+	}
+	if len(final) == 0 {
+		return ResponsesResult{}, fmt.Errorf("provider %s: stream ended without a completed response", p.cfg.Name)
+	}
+	var parsed struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(final, &parsed)
+	model := parsed.Model
+	if model == "" {
+		model = req.Model
+	}
+	return ResponsesResult{
+		Model:            model,
+		PromptTokens:     prompt,
+		CompletionTokens: completion,
+		TotalTokens:      total,
+		Raw:              final,
+	}, nil
+}
+
+type chatGPTEvent struct {
+	Type     string          `json:"type"`
+	Response json.RawMessage `json:"response"`
+}
+
+type chatGPTUsage struct {
+	Model string `json:"model"`
+	Usage struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+func (p *chatGPTProvider) ResponsesStream(ctx context.Context, req ResponsesRequest) (<-chan ResponsesChunk, error) {
+	httpReq, err := p.newRequest(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	res, err := p.streamClient.Do(httpReq)
+	if err != nil {
+		return nil, NewNetworkError(p.cfg.Name, err)
+	}
+	if res.StatusCode >= 400 {
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		return nil, p.classifyStatus(res.StatusCode, string(b))
+	}
+
+	ch := make(chan ResponsesChunk)
+	go func() {
+		defer close(ch)
+		defer res.Body.Close()
+		send := func(c ResponsesChunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		var frame strings.Builder
+		var final json.RawMessage
+		var prompt, completion, total int
+		var terminal bool
+		var terminalErr error
+
+		flush := func() bool {
+			if frame.Len() == 0 {
+				return true
+			}
+			raw := frame.String() + "\n"
+			frame.Reset()
+			return send(ResponsesChunk{Raw: raw})
+		}
+
+		scanner := bufio.NewScanner(res.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			if line == "" {
+				if !flush() {
+					return
+				}
+				if terminal {
+					send(ResponsesChunk{Done: true, Err: terminalErr, Final: final, PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total})
+					return
+				}
+				continue
+			}
+			frame.WriteString(line)
+			frame.WriteByte('\n')
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			var ev chatGPTEvent
+			if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+				continue
+			}
+			switch ev.Type {
+			case "response.completed", "response.incomplete":
+				terminal = true
+				final = ev.Response
+				var parsed chatGPTUsage
+				if err := json.Unmarshal(ev.Response, &parsed); err == nil {
+					prompt = parsed.Usage.InputTokens
+					completion = parsed.Usage.OutputTokens
+					total = parsed.Usage.TotalTokens
+				}
+			case "response.failed", "error":
+				terminal = true
+				msg := terminalMessage(ev.Response)
+				if msg == "" {
+					msg = ev.Type
+				}
+				terminalErr = fmt.Errorf("provider %s: %s", p.cfg.Name, msg)
+			}
+		}
+		if !flush() {
+			return
+		}
+		if err := scanner.Err(); err != nil {
+			send(ResponsesChunk{Done: true, Err: err, Final: final, PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total})
+			return
+		}
+		if terminal {
+			send(ResponsesChunk{Done: true, Err: terminalErr, Final: final, PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total})
+			return
+		}
+		send(ResponsesChunk{Done: true, Err: errors.New("upstream stream ended before response.completed"), Final: final, PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total})
+	}()
+	return ch, nil
+}
+
+// terminalMessage digs the human-readable reason out of a failed/error event.
+func terminalMessage(raw json.RawMessage) string {
+	var failed struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &failed); err != nil {
+		return ""
+	}
+	if failed.Error.Message != "" {
+		return failed.Error.Message
+	}
+	if failed.Error.Code != "" {
+		return failed.Error.Code
+	}
+	return failed.Message
+}
+
+// classifyStatus turns an upstream HTTP error into a gateway error. Plan limits
+// (429 usage/quota) are terminal: retrying wastes a call and silently falling
+// back to a paid provider would spend money the user did not ask to spend.
+func (p *chatGPTProvider) classifyStatus(status int, body string) error {
+	if status == http.StatusTooManyRequests && isPlanLimit(body) {
+		return &Error{
+			Provider:   p.cfg.Name,
+			StatusCode: status,
+			Retryable:  false,
+			Body:       body,
+			Err:        fmt.Errorf("provider %s: ChatGPT plan limit reached (no retry, no fallback): %s", p.cfg.Name, truncate(body, 300)),
+		}
+	}
+	return NewStatusError(p.cfg.Name, status, body)
+}
+
+// isPlanLimit recognises subscription-quota rejections versus ordinary rate
+// limiting, which should still be retried.
+func isPlanLimit(body string) bool {
+	b := strings.ToLower(body)
+	for _, marker := range []string{"usage_limit_reached", "usage limit", "quota", "limit reached", "insufficient_quota"} {
+		if strings.Contains(b, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncate(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}

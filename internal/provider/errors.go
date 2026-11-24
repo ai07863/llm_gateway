@@ -40,6 +40,9 @@ func IsRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrUnsupported) {
+		return false
+	}
 	var pe *Error
 	if errors.As(err, &pe) {
 		return pe != nil && pe.Retryable

@@ -42,7 +42,13 @@ func registerResponses(
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "model is required"}})
 			return
 		}
-		req := provider.ResponsesRequest{Model: probe.Model, Stream: probe.Stream, Raw: raw}
+		req := provider.ResponsesRequest{
+			Model:          probe.Model,
+			Stream:         probe.Stream,
+			Raw:            raw,
+			SessionID:      c.GetHeader("session_id"),
+			ConversationID: c.GetHeader("conversation_id"),
+		}
 		if probe.Stream {
 			if err := responsesStream(c, req); err != nil && !c.Writer.Written() {
 				writeResponsesError(c, err)

@@ -16,6 +16,18 @@ type ProviderConfig struct {
 	Model      string
 	Models     []string
 	EmbedModel string
+	// Kind selects the provider implementation: "openai" (default) or "chatgpt".
+	Kind string
+	// Subscription marks plan-billed providers (ChatGPT): usage is recorded at
+	// zero cost and the monthly spend guard does not reject or degrade them.
+	Subscription bool
+	// AccountID is the ChatGPT account id sent as chatgpt-account-id. When empty
+	// it is derived from the OAuth access token claims.
+	AccountID string
+	// Originator and Beta override the Codex-facing headers for the ChatGPT
+	// backend; empty values fall back to codex_cli_rs / responses=experimental.
+	Originator string
+	Beta       string
 }
 
 // ModelList returns every routable model, always including the primary Model.
@@ -88,6 +100,22 @@ func Load() (Settings, error) {
 			Name: "dashscope", BaseURL: getenv("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
 			APIKey: key, Model: model, Models: modelList(model, "DASHSCOPE_MODELS"),
 			EmbedModel: os.Getenv("DASHSCOPE_EMBED_MODEL"),
+		})
+	}
+	// ChatGPT subscription backend: talks the Responses API with an OAuth access
+	// token from codex login instead of a pay-as-you-go API key.
+	if tok := os.Getenv("CHATGPT_ACCESS_TOKEN"); tok != "" {
+		model := getenv("CHATGPT_MODEL", "gpt-5-codex")
+		s.Providers = append(s.Providers, ProviderConfig{
+			Name: "chatgpt", Kind: "chatgpt",
+			BaseURL:      getenv("CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/codex"),
+			APIKey:       tok,
+			Model:        model,
+			Models:       modelList(model, "CHATGPT_MODELS"),
+			Subscription: true,
+			AccountID:    os.Getenv("CHATGPT_ACCOUNT_ID"),
+			Originator:   os.Getenv("CHATGPT_ORIGINATOR"),
+			Beta:         os.Getenv("CHATGPT_BETA"),
 		})
 	}
 	return s, nil

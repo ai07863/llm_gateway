@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 type Message struct {
@@ -45,6 +46,11 @@ type ChatResponse struct {
 	// tool_calls and other fields survive.
 	Raw []byte `json:"-"`
 }
+
+// ErrUnsupported marks a provider that cannot serve a given API surface (for
+// example a subscription backend that only speaks the Responses API), so
+// failover can skip that target instead of surfacing its error to the client.
+var ErrUnsupported = errors.New("unsupported by provider")
 
 type Provider interface {
 	Name() string
