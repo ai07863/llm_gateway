@@ -286,3 +286,27 @@ func TestChatGPTUserAgentPrecedence(t *testing.T) {
 		t.Errorf("header value not sanitized: %q", got)
 	}
 }
+
+func TestChatGPTBetaCanBeDisabled(t *testing.T) {
+	var gotBeta string
+	var sent bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBeta = r.Header.Get("OpenAI-Beta")
+		_, sent = r.Header["Openai-Beta"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\n")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"r","usage":{"total_tokens":1}}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	p := newTestChatGPT(config.ProviderConfig{Name: "chatgpt", Kind: "chatgpt", BaseURL: srv.URL, APIKey: "opaque", Beta: "off"})
+	ch, err := p.ResponsesStream(context.Background(), ResponsesRequest{Model: "m", Stream: true, Raw: []byte(`{"model":"m"}`)})
+	if err != nil {
+		t.Fatalf("ResponsesStream: %v", err)
+	}
+	for range ch {
+	}
+	if sent || gotBeta != "" {
+		t.Errorf("beta header must be omitted, got %q", gotBeta)
+	}
+}

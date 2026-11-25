@@ -55,8 +55,13 @@ func NewChatGPT(cfg config.ProviderConfig) Provider {
 	if p.originator == "" {
 		p.originator = defaultChatGPTOriginator
 	}
-	if p.beta == "" {
+	switch strings.ToLower(strings.TrimSpace(p.beta)) {
+	case "":
 		p.beta = defaultChatGPTBeta
+	case "-", "none", "off":
+		// Escape hatch: the beta flag is not part of the public API and may be
+		// retired; allow turning it off without a rebuild.
+		p.beta = ""
 	}
 	return p
 }
@@ -131,7 +136,9 @@ func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest, 
 	h.Set("Authorization", "Bearer "+token)
 	h.Set("Accept", "text/event-stream")
 	h.Set("originator", p.originator)
-	h.Set("OpenAI-Beta", p.beta)
+	if p.beta != "" {
+		h.Set("OpenAI-Beta", p.beta)
+	}
 	if accountID == "" {
 		accountID = ChatGPTAccountID(token)
 	}

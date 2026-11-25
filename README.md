@@ -318,6 +318,7 @@ CHATGPT_AUTH_WRITEBACK=false    # true 时把轮换后的 token 写回 auth.json
 CHATGPT_MODEL=gpt-5-codex       # /v1/models 里展示的主模型
 CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
 CHATGPT_USER_AGENT=             # 可选：覆盖上游 User-Agent（默认透传客户端的）
+CHATGPT_BETA=                   # 可选：覆盖 OpenAI-Beta；设为 off 则完全不发该头
 ```
 
 订阅 provider 对任意 model slug 都放行（`AnyModel`）：Codex 的模型目录随版本变化，
