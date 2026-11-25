@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,17 @@ type ProviderConfig struct {
 	// backend; empty values fall back to codex_cli_rs / responses=experimental.
 	Originator string
 	Beta       string
+	// AnyModel makes the provider accept every model slug the client sends.
+	// Codex's model catalog changes between CLI releases, so a subscription
+	// provider cannot enumerate the slugs the backend will accept.
+	AnyModel bool
+	// AuthFile / TokenCache / AuthWriteback / RefreshURL / ClientID drive the
+	// OAuth token lifecycle for the ChatGPT backend (see provider/chatgpt_auth.go).
+	AuthFile      string
+	TokenCache    string
+	AuthWriteback bool
+	RefreshURL    string
+	ClientID      string
 }
 
 // ModelList returns every routable model, always including the primary Model.
@@ -42,14 +54,25 @@ func (p ProviderConfig) ModelList() []string {
 	return []string{p.Model}
 }
 
-// HasModel reports whether model is routable through this provider.
-func (p ProviderConfig) HasModel(model string) bool {
+// OwnsModel reports whether this provider explicitly lists model. AnyModel does
+// not count: a catch-all must never shadow a model another provider owns, or a
+// paid model would inherit the subscription provider's routing and pricing.
+func (p ProviderConfig) OwnsModel(model string) bool {
+	if model == "" || model == "*" {
+		return false
+	}
 	for _, m := range p.ModelList() {
 		if m == model {
 			return true
 		}
 	}
 	return false
+}
+
+// HasModel reports whether model is routable through this provider: explicitly
+// listed, or any slug when AnyModel is set.
+func (p ProviderConfig) HasModel(model string) bool {
+	return p.OwnsModel(model) || (p.AnyModel && model != "")
 }
 
 type Settings struct {
@@ -102,23 +125,64 @@ func Load() (Settings, error) {
 			EmbedModel: os.Getenv("DASHSCOPE_EMBED_MODEL"),
 		})
 	}
-	// ChatGPT subscription backend: talks the Responses API with an OAuth access
-	// token from codex login instead of a pay-as-you-go API key.
-	if tok := os.Getenv("CHATGPT_ACCESS_TOKEN"); tok != "" {
+	// ChatGPT subscription backend: talks the Responses API with Codex's OAuth
+	// credentials instead of a pay-as-you-go API key. Enabled by an explicit
+	// token/file override, CHATGPT_ENABLED, or by the auth.json `codex login`
+	// wrote - so a login done after the gateway was installed just works once
+	// the gateway is restarted.
+	authFile := os.Getenv("CHATGPT_AUTH_FILE")
+	if authFile == "" {
+		authFile = defaultCodexAuthFile()
+	}
+	if os.Getenv("CHATGPT_ACCESS_TOKEN") != "" || getbool("CHATGPT_ENABLED") || fileExists(authFile) {
 		model := getenv("CHATGPT_MODEL", "gpt-5-codex")
 		s.Providers = append(s.Providers, ProviderConfig{
 			Name: "chatgpt", Kind: "chatgpt",
-			BaseURL:      getenv("CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/codex"),
-			APIKey:       tok,
-			Model:        model,
-			Models:       modelList(model, "CHATGPT_MODELS"),
-			Subscription: true,
-			AccountID:    os.Getenv("CHATGPT_ACCOUNT_ID"),
-			Originator:   os.Getenv("CHATGPT_ORIGINATOR"),
-			Beta:         os.Getenv("CHATGPT_BETA"),
+			BaseURL:       getenv("CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/codex"),
+			APIKey:        os.Getenv("CHATGPT_ACCESS_TOKEN"),
+			Model:         model,
+			Models:        modelList(model, "CHATGPT_MODELS"),
+			Subscription:  true,
+			AnyModel:      true,
+			AccountID:     os.Getenv("CHATGPT_ACCOUNT_ID"),
+			Originator:    os.Getenv("CHATGPT_ORIGINATOR"),
+			Beta:          os.Getenv("CHATGPT_BETA"),
+			AuthFile:      authFile,
+			TokenCache:    getenv("CHATGPT_TOKEN_CACHE", "chatgpt-token.json"),
+			AuthWriteback: getbool("CHATGPT_AUTH_WRITEBACK"),
+			RefreshURL:    os.Getenv("CHATGPT_REFRESH_URL"),
+			ClientID:      os.Getenv("CHATGPT_CLIENT_ID"),
 		})
 	}
 	return s, nil
+}
+
+// defaultCodexAuthFile returns the auth.json `codex login` writes.
+func defaultCodexAuthFile() string {
+	if home := os.Getenv("CODEX_HOME"); home != "" {
+		return filepath.Join(home, "auth.json")
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(h, ".codex", "auth.json")
+}
+
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func getbool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // modelList builds the routable model list: the primary model first, then any

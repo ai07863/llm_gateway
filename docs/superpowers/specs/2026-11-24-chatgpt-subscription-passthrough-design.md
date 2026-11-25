@@ -1,8 +1,8 @@
 # ChatGPT 订阅后端（Codex 登录态）接入设计
 
 - 日期：2026-11-24
-- 状态：已实现（Phase 1，薄中继）
-- 范围：单账号、自用；不含 OAuth 登录页、不含多账号轮换
+- 状态：已实现（Phase 1 薄中继 + Phase 2 读取 codex auth.json、自动刷新 token）
+- 范围：单账号、自用；登录交给 `codex login`，网关不自建登录页、不做多账号轮换
 
 ## 1. 背景与目标
 
@@ -16,7 +16,7 @@
 2. 订阅请求按 0 成本记账，且不被月度预算守卫拦截。
 3. 订阅额度耗尽时给出明确错误，不静默回退到付费 provider。
 
-非目标：多账号、网关自持 OAuth 刷新、把 chat/completions 翻译成 responses。
+非目标：多账号、网关自建 OAuth 登录页、把 chat/completions 翻译成 responses。
 
 ## 2. 协议事实（从本机 codex.exe 26.1117.4957 提取）
 
@@ -95,17 +95,40 @@ usage 也取自该对象。`response.failed` 转成 error。
 否则 `targetsForModel` 会把它当成"备选"丢给付费 provider（并换成那个 provider 自己的模型名），
 等于既替用户花钱、又悄悄换了模型。
 
+### 4.6 模型路由优先级
+
+订阅 provider 的 `AnyModel` 是**兜底**，不是所有权：
+
+- `OwnsModel(model)` 只认真实列出的 slug；`AnyModel` 不算。
+- `subscriptionModel(model)`：先看显式所有者——付费 provider 拥有 → 走预算守卫；
+  没有所有者时才看订阅 catch-all → 免预算。
+- `targetsForModel(model)`：显式 owner 优先，其次订阅 catch-all（仅当无人拥有该 slug），
+  最后才是其它 provider。避免付费模型被订阅 provider "认领"、也避免未知 slug
+  先落到第一个付费 provider 上被换成别的模型。
+
 ## 5. 配置
 
+默认零配置：只要 `~/.codex/auth.json`（或 `$CODEX_HOME/auth.json`）存在，
+网关启动时就自动挂载 `chatgpt` provider。`codex login` 之后重启网关即可生效。
+
 ```dotenv
-CHATGPT_ACCESS_TOKEN=      # 必填，启用开关
+CHATGPT_ENABLED=           # 可选，true 时即使还没登录也先挂载 provider
+CHATGPT_AUTH_FILE=         # 可选，默认 ~/.codex/auth.json（尊重 CODEX_HOME）
+CHATGPT_ACCESS_TOKEN=      # 可选，手工指定静态 token（不会自动刷新）
 CHATGPT_ACCOUNT_ID=        # 可选，缺省从 JWT 解析
 CHATGPT_BASE_URL=https://chatgpt.com/backend-api/codex
-CHATGPT_MODEL=gpt-5-codex
-CHATGPT_MODELS=            # 额外可路由模型，逗号分隔
+CHATGPT_MODEL=gpt-5-codex  # 仅用于 /v1/models 展示；实际接受任意 slug
+CHATGPT_MODELS=            # 额外展示的模型，逗号分隔
+CHATGPT_TOKEN_CACHE=       # 刷新后的 token 缓存，默认 ./chatgpt-token.json
+CHATGPT_AUTH_WRITEBACK=    # 可选，true 时把刷新结果回写 auth.json（默认关）
+CHATGPT_REFRESH_URL=       # 可选，默认 https://auth.openai.com/oauth/token
+CHATGPT_CLIENT_ID=         # 可选，默认 Codex 的 app_EMoamEEZ73f0CkXaXp7hrann
 CHATGPT_ORIGINATOR=        # 默认 codex_cli_rs
 CHATGPT_BETA=              # 默认 responses=experimental
 ```
+
+`AnyModel=true`：订阅 provider 接受客户端发来的任意 model slug（Codex 升级后
+模型目录变化不需要改配置），`/v1/models` 仍只展示显式列出的名字。
 
 ## 6. 测试
 
@@ -113,6 +136,10 @@ CHATGPT_BETA=              # 默认 responses=experimental
   JWT 账号解析、非流式聚合、流式帧透传、plan-limit 不可重试、chat 接口报 unsupported。
 - `internal/proxy/failover_unsupported_test.go`：不支持 chat 的 target 被跳过。
 - `internal/config/config_test.go`：token 缺失时不注册 provider；默认模型 + 额外模型顺序。
+- `internal/api/routing_precedence_test.go`：付费模型不被 AnyModel 订阅 provider 抢走；
+  超预算时付费模型仍被拒、订阅 slug 仍放行；未知 slug 优先给订阅 catch-all。
+- `internal/api/models_test.go`：`/v1/models` 不输出 `"*"`。
+- `internal/provider/chatgpt_auth_test.go`：过期刷新、401 刷新重试、缓存优先、回写保留字段。
 - `internal/api/subscription_test.go`：chat 命中订阅模型返回 400 且不落到付费 provider；
   订阅模型绕过预算拒绝；用量记 0 成本且不污染月度花费；plan limit 429 不切付费 provider。
 - 全量 `go test ./...` 通过。
@@ -123,10 +150,13 @@ CHATGPT_BETA=              # 默认 responses=experimental
 - **私有不稳定**：`backend-api/codex` 是内部接口，字段随 Codex 升级可能变化；
   provider 层已集中在单文件，改动面可控。
 - **凭据**：access token 明文存于 `.env`，与其它 API key 同等对待；勿提交。
-- **无自动刷新**：token 过期后需手工更新（Phase 2 再做刷新）。
+- **凭据刷新**：access token 在 JWT `exp` 前 2 分钟自动刷新，上游 401 时再刷新重试一次。
+  刷新会轮换 refresh token，新值写入 `chatgpt-token.json`（0600、已 gitignore），
+  下次启动优先用它，避免 auth.json 里的旧 refresh token 覆盖已轮换的。
+  `CHATGPT_AUTH_WRITEBACK=true` 才回写 `~/.codex/auth.json`（默认关闭，那是 Codex 的文件）。
 
 ## 8. 后续（未做）
 
-1. 网关自持 OAuth（PKCE + 刷新 + SQLite 存 token），顺带解决过期问题。
+1. 可选的网关自建 OAuth 登录页（PKCE）；目前登录仍由 `codex login` 完成。
 2. `/v1/models` 的订阅模型元数据（context window / reasoning 支持）下发给 Codex。
 3. 订阅用量与付费花费在看板上分列展示。

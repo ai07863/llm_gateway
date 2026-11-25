@@ -30,7 +30,7 @@ type chatGPTProvider struct {
 	cfg          config.ProviderConfig
 	client       *http.Client
 	streamClient *http.Client
-	accountID    string
+	auth         *chatGPTAuth
 	originator   string
 	beta         string
 }
@@ -45,12 +45,9 @@ func NewChatGPT(cfg config.ProviderConfig) Provider {
 		cfg:          cfg,
 		client:       &http.Client{Timeout: 10 * time.Minute, Transport: tr},
 		streamClient: &http.Client{Transport: tr.Clone()},
-		accountID:    cfg.AccountID,
+		auth:         newChatGPTAuth(cfg),
 		originator:   cfg.Originator,
 		beta:         cfg.Beta,
-	}
-	if p.accountID == "" {
-		p.accountID = ChatGPTAccountID(cfg.APIKey)
 	}
 	if p.originator == "" {
 		p.originator = defaultChatGPTOriginator
@@ -102,7 +99,7 @@ func ChatGPTAccountID(token string) string {
 
 // newRequest builds the upstream call, always as a stream because the backend
 // rejects non-streaming requests.
-func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest) (*http.Request, error) {
+func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest, token, accountID string) (*http.Request, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(req.Raw, &m); err != nil {
 		return nil, err
@@ -128,12 +125,15 @@ func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest) 
 	}
 	h := httpReq.Header
 	h.Set("Content-Type", "application/json")
-	h.Set("Authorization", "Bearer "+p.cfg.APIKey)
+	h.Set("Authorization", "Bearer "+token)
 	h.Set("Accept", "text/event-stream")
 	h.Set("originator", p.originator)
 	h.Set("OpenAI-Beta", p.beta)
-	if p.accountID != "" {
-		h.Set("chatgpt-account-id", p.accountID)
+	if accountID == "" {
+		accountID = ChatGPTAccountID(token)
+	}
+	if accountID != "" {
+		h.Set("chatgpt-account-id", accountID)
 	}
 	if req.SessionID != "" {
 		h.Set("session_id", req.SessionID)
@@ -198,19 +198,63 @@ type chatGPTUsage struct {
 	} `json:"usage"`
 }
 
+// openStream sends one request and, on a 401, renews the OAuth token once and
+// retries. The retry is bounded so a revoked session fails fast instead of
+// looping against the token endpoint.
+func (p *chatGPTProvider) openStream(ctx context.Context, req ResponsesRequest) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		token, accountID, err := p.auth.Token(ctx)
+		if err != nil {
+			return nil, p.authError(err)
+		}
+		httpReq, err := p.newRequest(ctx, req, token, accountID)
+		if err != nil {
+			return nil, err
+		}
+		res, err := p.streamClient.Do(httpReq)
+		if err != nil {
+			return nil, NewNetworkError(p.cfg.Name, err)
+		}
+		if res.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10))
+			res.Body.Close()
+			if _, _, refreshErr := p.auth.Invalidate(ctx, token); refreshErr != nil {
+				return nil, p.authError(refreshErr)
+			}
+			continue
+		}
+		if res.StatusCode >= 400 {
+			b, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			return nil, p.classifyStatus(res.StatusCode, string(b))
+		}
+		return res, nil
+	}
+}
+
+// authError reports a credential problem as a 401 in the OpenAI error shape so
+// the Codex TUI shows "log in again" instead of a generic gateway failure.
+func (p *chatGPTProvider) authError(err error) error {
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    "authentication_error",
+			"code":    "chatgpt_auth_unavailable",
+			"message": err.Error(),
+		},
+	})
+	return &Error{
+		Provider:   p.cfg.Name,
+		StatusCode: http.StatusUnauthorized,
+		Retryable:  false,
+		Body:       string(body),
+		Err:        fmt.Errorf("provider %s: %w", p.cfg.Name, err),
+	}
+}
+
 func (p *chatGPTProvider) ResponsesStream(ctx context.Context, req ResponsesRequest) (<-chan ResponsesChunk, error) {
-	httpReq, err := p.newRequest(ctx, req)
+	res, err := p.openStream(ctx, req)
 	if err != nil {
 		return nil, err
-	}
-	res, err := p.streamClient.Do(httpReq)
-	if err != nil {
-		return nil, NewNetworkError(p.cfg.Name, err)
-	}
-	if res.StatusCode >= 400 {
-		b, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		return nil, p.classifyStatus(res.StatusCode, string(b))
 	}
 
 	ch := make(chan ResponsesChunk)

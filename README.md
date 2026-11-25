@@ -286,13 +286,30 @@ Codex 0.166 可以直接使用 Responses 协议：在 `~/.codex/config.toml` 中
 ## ChatGPT 订阅后端（自用）
 
 除了按 token 计费的 API key provider，网关还能挂一个 **ChatGPT 订阅**后端：用 `codex login` 得到的
-access token 走 `https://chatgpt.com/backend-api/codex/responses`，把订阅额度接进同一个入口。
+OAuth 凭据走 `https://chatgpt.com/backend-api/codex/responses`，把订阅额度接进同一个入口。
+
+**默认不需要手工粘贴 token**：网关启动时会读 `~/.codex/auth.json`（`CODEX_HOME` 存在时读
+`$CODEX_HOME/auth.json`），发现登录态就自动挂上 `chatgpt` provider。access token 快过期或用上游
+401 拒绝时，用同一个 `refresh_token` 调 `https://auth.openai.com/oauth/token` 续期，把轮换后的
+token 存到 `chatgpt-token.json`（已 gitignore，权限 0600）。所以典型流程是：
+
+```bash
+codex login                 # 只做一次
+# 重启网关
+./start.cmd
+```
 
 ```dotenv
-CHATGPT_ACCESS_TOKEN=<codex 登录后的 access token>
-CHATGPT_MODEL=gpt-5-codex
-CHATGPT_MODELS=gpt-5,gpt-5.1-codex
+CHATGPT_ENABLED=true            # 可选：强制启用（还没登录时也能先把 provider 挂上）
+CHATGPT_AUTH_FILE=              # 可选：覆盖 auth.json 路径
+CHATGPT_TOKEN_CACHE=chatgpt-token.json  # 续期后的凭据副本
+CHATGPT_AUTH_WRITEBACK=false    # true 时把轮换后的 token 写回 auth.json
+CHATGPT_MODEL=gpt-5-codex       # /v1/models 里展示的主模型
+CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
 ```
+
+订阅 provider 对任意 model slug 都放行（`AnyModel`）：Codex 的模型目录随版本变化，
+写死 slug 会在你升级 CLI 后失效；真正的校验交给上游。
 
 行为约定：
 
@@ -302,6 +319,8 @@ CHATGPT_MODELS=gpt-5,gpt-5.1-codex
 - 请求会自动补 `chatgpt-account-id`（从 token 的 JWT claim 解析，可用 `CHATGPT_ACCOUNT_ID` 覆盖）、
   `originator: codex_cli_rs`、`OpenAI-Beta`、`store:false`，并强制 `stream:true`；
   客户端的 `session_id` / `conversation_id` 头会原样转发。
+- 凭据缺失时返回 401 + OpenAI 错误形状（`authentication_error`），提示重新 `codex login`，
+  不会静默回退到付费 provider。
 - 用量按 **0 成本** 记账（token 数照记），且不受 `BUDGET_MONTHLY_LIMIT` 的降级/拦截影响——
   包月额度不按 token 计费，把它算进月度花费会让预算判断失真。
 - 订阅额度耗尽（429 `usage_limit_reached`）**不重试、不自动切到付费 provider**，直接返回错误：

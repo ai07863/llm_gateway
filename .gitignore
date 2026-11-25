@@ -9,3 +9,4 @@ __pycache__/
 *.pyc
 /bin/
 *.log
+chatgpt-token.json

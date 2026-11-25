@@ -23,6 +23,10 @@ func chdir(t *testing.T, dir string) {
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
+	// Keep provider auto-detection deterministic: never pick up the real
+	// ~/.codex/auth.json of whoever runs the tests.
+	t.Setenv("CHATGPT_AUTH_FILE", filepath.Join(dir, "codex-auth.json"))
+	t.Setenv("CHATGPT_ENABLED", "")
 	t.Cleanup(func() { _ = os.Chdir(old) })
 }
 
@@ -220,6 +224,39 @@ func TestLoadChatGPTProvider(t *testing.T) {
 	}
 	if got := p.ModelList(); len(got) != 3 || got[0] != "gpt-5-codex" {
 		t.Fatalf("want default model first plus extras, got %v", got)
+	}
+}
+
+func TestLoadChatGPTProviderFromCodexAuthFile(t *testing.T) {
+	dir := t.TempDir()
+	writeDotEnv(t, dir, "")
+	clearEnv(t, "GATEWAY_TOKEN", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY",
+		"CHATGPT_ACCESS_TOKEN", "CHATGPT_ENABLED")
+	chdir(t, dir)
+
+	// chdir pins CHATGPT_AUTH_FILE to codex-auth.json inside the temp dir.
+	authPath := filepath.Join(dir, "codex-auth.json")
+	body := `{"tokens":{"access_token":"tok-file","refresh_token":"rt-1","account_id":"acct-9"},"last_refresh":"2026-11-20T00:00:00Z"}`
+	if err := os.WriteFile(authPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(s.Providers) != 1 || s.Providers[0].Kind != "chatgpt" {
+		t.Fatalf("want chatgpt provider from auth.json, got %+v", s.Providers)
+	}
+	p := s.Providers[0]
+	if p.APIKey != "" || p.AuthFile != authPath {
+		t.Fatalf("auth file not wired: %+v", p)
+	}
+	if !p.AnyModel || !p.HasModel("gpt-6.2-sol") {
+		t.Fatalf("subscription provider must accept any model slug")
+	}
+	if p.TokenCache != "chatgpt-token.json" {
+		t.Fatalf("token cache default = %q", p.TokenCache)
 	}
 }
 

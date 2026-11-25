@@ -39,6 +39,10 @@ func NewRouter(s config.Settings) *gin.Engine {
 	for _, pc := range s.Providers {
 		providers = append(providers, provider.New(pc))
 		for _, model := range pc.ModelList() {
+			// "*" is the AnyModel marker, not a real model id.
+			if model == "*" {
+				continue
+			}
 			models = append(models, model)
 			if score, ok := pricing.Score(model); ok {
 				modelCandidates = append(modelCandidates, budget.Model{Name: model, Price: score})
@@ -47,13 +51,20 @@ func NewRouter(s config.Settings) *gin.Engine {
 	}
 	// subscriptionModel reports whether model is served by a plan-billed provider;
 	// such requests are free at the margin, so the spend guard must not touch them.
+	// An explicit owner always wins: a subscription catch-all (AnyModel) only
+	// covers slugs no other provider lists, so a paid model is never treated as
+	// free just because the subscription provider accepts every slug.
 	subscriptionModel := func(model string) bool {
+		var catchAll bool
 		for _, pc := range s.Providers {
-			if pc.Subscription && pc.HasModel(model) {
-				return true
+			if pc.OwnsModel(model) {
+				return pc.Subscription
+			}
+			if pc.Subscription && pc.AnyModel {
+				catchAll = true
 			}
 		}
-		return false
+		return catchAll
 	}
 	// subscriptionProvider reports whether the named provider is plan-billed.
 	subscriptionProvider := func(name string) bool {
@@ -139,16 +150,27 @@ func NewRouter(s config.Settings) *gin.Engine {
 	}
 
 	targetsForModel := func(model string) []proxy.Target {
-		var owners, others []proxy.Target
+		// owners: providers that list this exact slug and get it verbatim.
+		// catchAll: subscription providers that accept any slug; they are only
+		//   used when nobody owns the model, never as a failover for a paid
+		//   model (the subscription backend would reject that slug anyway).
+		// others: remaining providers, tried last with their own model.
+		var owners, catchAll, others []proxy.Target
 		for i, pc := range s.Providers {
-			if pc.HasModel(model) {
+			switch {
+			case pc.OwnsModel(model):
 				owners = append(owners, proxy.Target{Provider: providers[i], Model: model})
-			} else {
+			case pc.Subscription && pc.AnyModel:
+				catchAll = append(catchAll, proxy.Target{Provider: providers[i], Model: model})
+			default:
 				others = append(others, proxy.Target{Provider: providers[i], Model: pc.Model})
 			}
 		}
 		if len(owners) > 0 {
 			return append(owners, others...)
+		}
+		if len(catchAll) > 0 {
+			return append(catchAll, others...)
 		}
 		if len(providers) == 0 {
 			return nil

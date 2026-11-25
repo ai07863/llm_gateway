@@ -117,7 +117,11 @@ func (p *openAICompat) Responses(ctx context.Context, req ResponsesRequest) (Res
 }
 
 type responsesEvent struct {
-	Type     string `json:"type"`
+	Type  string `json:"type"`
+	Error struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	} `json:"error"`
 	Response struct {
 		Usage struct {
 			InputTokens  int `json:"input_tokens"`
@@ -188,11 +192,14 @@ func (p *openAICompat) ResponsesStream(ctx context.Context, req ResponsesRequest
 				prompt = ev.Response.Usage.InputTokens
 				completion = ev.Response.Usage.OutputTokens
 				total = ev.Response.Usage.TotalTokens
-			case "response.failed":
+			case "response.failed", "error":
 				terminal = true
 				msg := ev.Response.Error.Message
 				if msg == "" {
-					msg = "response.failed"
+					msg = ev.Error.Message
+				}
+				if msg == "" {
+					msg = ev.Type
 				}
 				terminalErr = errors.New(msg)
 			}
