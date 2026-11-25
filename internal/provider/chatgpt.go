@@ -20,6 +20,9 @@ import (
 const (
 	defaultChatGPTOriginator = "codex_cli_rs"
 	defaultChatGPTBeta       = "responses=experimental"
+	// defaultChatGPTUserAgent keeps the upstream edge from seeing Go's default
+	// agent, which it treats as a non-Codex client.
+	defaultChatGPTUserAgent = "codex_cli_rs/0.0.0 (llm-gateway)"
 )
 
 // chatGPTProvider serves the Responses API against the ChatGPT subscription
@@ -141,7 +144,42 @@ func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest, 
 	if req.ConversationID != "" {
 		h.Set("conversation_id", req.ConversationID)
 	}
+	h.Set("User-Agent", p.userAgent(req.UserAgent))
+	for name, value := range req.ExtraHeaders {
+		if value != "" {
+			h.Set(name, value)
+		}
+	}
 	return httpReq, nil
+}
+
+// userAgent picks the upstream User-Agent: the caller's own first (Codex sends
+// a genuine codex_cli_rs/<version> string), then the configured override, then
+// the built-in default.
+func (p *chatGPTProvider) userAgent(incoming string) string {
+	if ua := sanitizeHeaderValue(incoming); ua != "" {
+		return ua
+	}
+	if ua := sanitizeHeaderValue(p.cfg.UserAgent); ua != "" {
+		return ua
+	}
+	return defaultChatGPTUserAgent
+}
+
+// sanitizeHeaderValue keeps printable ASCII and bounds the length so a
+// malformed client header cannot make net/http reject the upstream request.
+func sanitizeHeaderValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	b := make([]byte, 0, len(v))
+	for i := 0; i < len(v) && len(b) < 256; i++ {
+		if c := v[i]; c >= 0x20 && c < 0x7f {
+			b = append(b, c)
+		}
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // Responses serves a non-streaming client by draining the upstream stream and

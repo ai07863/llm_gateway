@@ -317,6 +317,7 @@ CHATGPT_TOKEN_CACHE=chatgpt-token.json  # 续期后的凭据副本
 CHATGPT_AUTH_WRITEBACK=false    # true 时把轮换后的 token 写回 auth.json
 CHATGPT_MODEL=gpt-5-codex       # /v1/models 里展示的主模型
 CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
+CHATGPT_USER_AGENT=             # 可选：覆盖上游 User-Agent（默认透传客户端的）
 ```
 
 订阅 provider 对任意 model slug 都放行（`AnyModel`）：Codex 的模型目录随版本变化，
@@ -330,6 +331,10 @@ CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
 - 请求会自动补 `chatgpt-account-id`（从 token 的 JWT claim 解析，可用 `CHATGPT_ACCOUNT_ID` 覆盖）、
   `originator: codex_cli_rs`、`OpenAI-Beta`、`store:false`，并强制 `stream:true`；
   客户端的 `session_id` / `conversation_id` 头会原样转发。
+- `User-Agent` 优先透传 Codex 自己发的 `codex_cli_rs/<version>`（其次 `CHATGPT_USER_AGENT`，
+  最后是内置默认值）——订阅后端在边缘会拒绝 `Go-http-client` 这类通用 UA。
+  另外只透传 `x-codex-beta-features` / `x-codex-turn-state` / `x-codex-routing-hint` /
+  `x-codex-parent-thread-id` 四个头，其余客户端头一律不转发。
 - 凭据缺失时返回 401 + OpenAI 错误形状（`authentication_error`），提示重新 `codex login`，
   不会静默回退到付费 provider。
 - 用量按 **0 成本** 记账（token 数照记），且不受 `BUDGET_MONTHLY_LIMIT` 的降级/拦截影响——

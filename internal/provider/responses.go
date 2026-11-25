@@ -19,6 +19,12 @@ type ResponsesRequest struct {
 	// conversation_id headers the Codex backend uses for conversation affinity.
 	SessionID      string
 	ConversationID string
+	// UserAgent is the caller's own User-Agent. The ChatGPT backend rejects
+	// generic agents, so the subscription provider prefers it over its default.
+	UserAgent string
+	// ExtraHeaders carries a small allowlist of Codex-specific headers the
+	// backend understands (x-codex-beta-features and friends).
+	ExtraHeaders map[string]string
 }
 
 type ResponsesResult struct {

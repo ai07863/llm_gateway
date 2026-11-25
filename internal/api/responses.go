@@ -48,6 +48,8 @@ func registerResponses(
 			Raw:            raw,
 			SessionID:      c.GetHeader("session_id"),
 			ConversationID: c.GetHeader("conversation_id"),
+			UserAgent:      c.GetHeader("User-Agent"),
+			ExtraHeaders:   codexHeaders(c),
 		}
 		if probe.Stream {
 			if err := responsesStream(c, req); err != nil && !c.Writer.Written() {
@@ -62,6 +64,29 @@ func registerResponses(
 		}
 		c.Data(http.StatusOK, "application/json", res.Raw)
 	})
+}
+
+// codexHeaderAllowlist are the Codex-specific request headers worth passing to
+// the subscription backend. Everything else the client sends stays local: the
+// gateway is not an open header proxy.
+var codexHeaderAllowlist = []string{
+	"x-codex-beta-features",
+	"x-codex-turn-state",
+	"x-codex-routing-hint",
+	"x-codex-parent-thread-id",
+}
+
+func codexHeaders(c *gin.Context) map[string]string {
+	var out map[string]string
+	for _, name := range codexHeaderAllowlist {
+		if v := c.GetHeader(name); v != "" {
+			if out == nil {
+				out = make(map[string]string, len(codexHeaderAllowlist))
+			}
+			out[name] = v
+		}
+	}
+	return out
 }
 
 // writeResponsesError mirrors writeError but passes a 4xx upstream body through

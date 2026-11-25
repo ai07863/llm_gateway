@@ -29,6 +29,9 @@ type ProviderConfig struct {
 	// backend; empty values fall back to codex_cli_rs / responses=experimental.
 	Originator string
 	Beta       string
+	// UserAgent overrides the User-Agent sent to the ChatGPT backend; empty
+	// falls back to the caller's UA and then to a codex_cli_rs-style default.
+	UserAgent string
 	// AnyModel makes the provider accept every model slug the client sends.
 	// Codex's model catalog changes between CLI releases, so a subscription
 	// provider cannot enumerate the slugs the backend will accept.
@@ -147,6 +150,7 @@ func Load() (Settings, error) {
 			AccountID:     os.Getenv("CHATGPT_ACCOUNT_ID"),
 			Originator:    os.Getenv("CHATGPT_ORIGINATOR"),
 			Beta:          os.Getenv("CHATGPT_BETA"),
+			UserAgent:     os.Getenv("CHATGPT_USER_AGENT"),
 			AuthFile:      authFile,
 			TokenCache:    getenv("CHATGPT_TOKEN_CACHE", "chatgpt-token.json"),
 			AuthWriteback: getbool("CHATGPT_AUTH_WRITEBACK"),

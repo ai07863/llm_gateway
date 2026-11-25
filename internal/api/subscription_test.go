@@ -122,6 +122,9 @@ func TestSubscriptionResponsesSkipsBudgetAndRecordsZeroCost(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer tok")
 	req.Header.Set("session_id", "sess-7")
 	req.Header.Set("conversation_id", "conv-7")
+	req.Header.Set("User-Agent", "codex_cli_rs/0.44.0 (Windows 11; x86_64)")
+	req.Header.Set("x-codex-beta-features", "alpha,beta")
+	req.Header.Set("X-Not-Allowlisted", "secret")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -149,6 +152,15 @@ func TestSubscriptionResponsesSkipsBudgetAndRecordsZeroCost(t *testing.T) {
 	}
 	if got := gotHeader.Get("conversation_id"); got != "conv-7" {
 		t.Fatalf("conversation id not forwarded, got %q", got)
+	}
+	if got := gotHeader.Get("User-Agent"); got != "codex_cli_rs/0.44.0 (Windows 11; x86_64)" {
+		t.Fatalf("client user agent not forwarded, got %q", got)
+	}
+	if got := gotHeader.Get("x-codex-beta-features"); got != "alpha,beta" {
+		t.Fatalf("allowlisted codex header not forwarded, got %q", got)
+	}
+	if got := gotHeader.Get("X-Not-Allowlisted"); got != "" {
+		t.Fatalf("non-allowlisted header must stay local, got %q", got)
 	}
 	if gotBody["stream"] != true {
 		t.Fatalf("upstream request must be forced to stream, got %v", gotBody["stream"])

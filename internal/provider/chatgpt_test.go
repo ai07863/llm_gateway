@@ -52,6 +52,7 @@ func TestChatGPTAccountIDFromJWT(t *testing.T) {
 
 func TestChatGPTResponsesInjectsHeadersAndAggregates(t *testing.T) {
 	var gotPath, gotAuth, gotAccount, gotOriginator, gotBeta, gotSession, gotConv, gotAccept string
+	var gotUA, gotBetaFeatures string
 	var gotBody map[string]json.RawMessage
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +64,8 @@ func TestChatGPTResponsesInjectsHeadersAndAggregates(t *testing.T) {
 		gotSession = r.Header.Get("session_id")
 		gotConv = r.Header.Get("conversation_id")
 		gotAccept = r.Header.Get("Accept")
+		gotUA = r.Header.Get("User-Agent")
+		gotBetaFeatures = r.Header.Get("x-codex-beta-features")
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &gotBody)
 
@@ -85,6 +88,8 @@ func TestChatGPTResponsesInjectsHeadersAndAggregates(t *testing.T) {
 		Raw:            []byte(`{"model":"deepseek-v4.1-flash","stream":false,"store":true,"input":"hi"}`),
 		SessionID:      "sess-1",
 		ConversationID: "conv-1",
+		UserAgent:      "codex_cli_rs/0.44.0 (Windows 11; x86_64)",
+		ExtraHeaders:   map[string]string{"x-codex-beta-features": "alpha,beta"},
 	}
 	res, err := p.Responses(context.Background(), req)
 	if err != nil {
@@ -111,6 +116,12 @@ func TestChatGPTResponsesInjectsHeadersAndAggregates(t *testing.T) {
 	}
 	if !strings.Contains(gotAccept, "text/event-stream") {
 		t.Errorf("accept = %q", gotAccept)
+	}
+	if gotUA != "codex_cli_rs/0.44.0 (Windows 11; x86_64)" {
+		t.Errorf("client UA not forwarded: %q", gotUA)
+	}
+	if gotBetaFeatures != "alpha,beta" {
+		t.Errorf("allowlisted codex header not forwarded: %q", gotBetaFeatures)
 	}
 	if string(gotBody["stream"]) != "true" {
 		t.Errorf("stream not forced: %s", string(gotBody["stream"]))
@@ -224,5 +235,54 @@ func TestChatGPTChatIsUnsupported(t *testing.T) {
 	}
 	if IsRetryable(err) {
 		t.Fatalf("unsupported errors must not be retried")
+	}
+}
+
+func TestChatGPTUserAgentPrecedence(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\n")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"r","usage":{"total_tokens":1}}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	drain := func(p *chatGPTProvider, req ResponsesRequest) {
+		t.Helper()
+		ch, err := p.ResponsesStream(context.Background(), req)
+		if err != nil {
+			t.Fatalf("ResponsesStream: %v", err)
+		}
+		for range ch {
+		}
+	}
+
+	base := config.ProviderConfig{Name: "chatgpt", Kind: "chatgpt", BaseURL: srv.URL, APIKey: "opaque"}
+	req := ResponsesRequest{Model: "gpt-5-codex", Stream: true, Raw: []byte(`{"model":"gpt-5-codex","stream":true}`)}
+
+	drain(newTestChatGPT(base), req)
+	if got != defaultChatGPTUserAgent {
+		t.Errorf("default UA = %q, want %q", got, defaultChatGPTUserAgent)
+	}
+
+	cfg := base
+	cfg.UserAgent = "codex_cli_rs/9.9.9 (Configured)"
+	drain(newTestChatGPT(cfg), req)
+	if got != cfg.UserAgent {
+		t.Errorf("configured UA should win over default, got %q", got)
+	}
+
+	withClient := req
+	withClient.UserAgent = "codex_cli_rs/0.44.0 (Windows 11; x86_64) codex_cli_rs/0.44.0"
+	drain(newTestChatGPT(cfg), withClient)
+	if got != withClient.UserAgent {
+		t.Errorf("client UA should win over configured value, got %q", got)
+	}
+
+	withClient.UserAgent = "bad\r\nagent"
+	drain(newTestChatGPT(cfg), withClient)
+	if strings.ContainsAny(got, "\r\n") {
+		t.Errorf("header value not sanitized: %q", got)
 	}
 }
