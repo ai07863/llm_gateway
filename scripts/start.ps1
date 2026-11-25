@@ -39,7 +39,15 @@ $port = if ($listen -match ':(\d+)\s*$') { $Matches[1] } else { '8090' }
 $badLines = @($lines | Where-Object { $_ -match '^\s*#.*\b[A-Z][A-Z0-9_]*\s*=\s*\S' })
 if ($badLines.Count -gt 0) { Fail ".env 疑似换行损坏（注释行里出现了 KEY=VALUE）。请用编辑器修正换行后重试。" }
 $hasProvider = @($lines | Where-Object { $_ -match '^[ \t]*(DASHSCOPE|OPENAI|DEEPSEEK)_API_KEY[ \t]*=[ \t]*\S' }).Count -gt 0
-if (-not $hasProvider) { Fail ".env 里没有可用的 provider API_KEY（DASHSCOPE/OPENAI/DEEPSEEK），聊天会 502。请填写后重试。" }
+
+# ChatGPT 订阅：`codex login` 会把 OAuth 登录态写到 auth.json，网关启动时自动挂载。
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+$codexAuthFile = Join-Path $codexHome 'auth.json'
+$hasSubscription = Test-Path -LiteralPath $codexAuthFile
+
+if (-not $hasProvider -and -not $hasSubscription) {
+  Fail ".env 里没有可用的 provider API_KEY（DASHSCOPE/OPENAI/DEEPSEEK），也没有检测到 ChatGPT 登录态。`n       请填写 API_KEY，或先运行 codex login，然后重试。"
+}
 
 # 2) 释放端口（只结束本目录的 bin\gateway.exe，避免误杀 go/docker 等进程）
 $binDir = Join-Path $root 'bin'
@@ -114,6 +122,11 @@ Write-Host "端口:             $port"
 Write-Host "看板(免填 token): http://localhost:$port/?token=$token"
 Write-Host "健康检查:         http://localhost:$port/healthz"
 Write-Host "价格表来源:       $pricingSource"
+if ($hasSubscription) {
+  Write-Host "ChatGPT 订阅:     已检测到登录态 ($codexAuthFile)" -ForegroundColor Green
+} else {
+  Write-Host "ChatGPT 订阅:     未检测到 $codexAuthFile（codex login 后重启网关即可启用）" -ForegroundColor Yellow
+}
 Write-Host "停止:             powershell -ExecutionPolicy Bypass -File scripts\stop.ps1"
 Write-Host ""
 Write-Host "opencode 无需重启（它每次请求时才连网关）；只有改过 opencode.json 才需要重启 opencode。" -ForegroundColor Cyan

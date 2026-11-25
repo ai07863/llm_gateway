@@ -26,7 +26,11 @@ func NewRouter(s config.Settings) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery(), RequestIDMiddleware())
 	registerDashboard(r)
-	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
+	// /healthz stays unauthenticated for probes, but reports which backends are
+	// mounted so a restart after `codex login` can be verified without the token.
+	r.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "providers": providerHealth(s.Providers)})
+	})
 
 	m := metrics.New()
 	r.GET("/metrics", AuthMiddleware(s.GatewayToken), m.Handler())
@@ -389,6 +393,20 @@ func NewRouter(s config.Settings) *gin.Engine {
 	)
 
 	return r
+}
+
+// providerHealth reports mounted backends by name. It never includes endpoints,
+// model slugs or credentials: /healthz is reachable without the gateway token.
+func providerHealth(ps []config.ProviderConfig) []gin.H {
+	out := make([]gin.H, 0, len(ps))
+	for _, p := range ps {
+		entry := gin.H{"name": p.Name}
+		if p.Subscription {
+			entry["subscription"] = true
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // startRetention prunes old usage rows now and then once a day.

@@ -299,6 +299,17 @@ codex login                 # 只做一次
 ./start.cmd
 ```
 
+重启后不用网关 token 就能确认有没有挂上：
+
+```powershell
+curl http://localhost:8090/healthz
+# {"status":"ok","providers":[{"name":"dashscope"},{"name":"deepseek"},{"name":"chatgpt","subscription":true}]}
+```
+
+`start.cmd` 也会直接打印 `ChatGPT 订阅: 已检测到登录态 (...)` 或提示还没登录。
+带 token 再查 `/v1/models`，看到 `gpt-5-codex` 即说明订阅后端已就绪；它只是展示名，
+Codex 发任意 slug 都会路由给订阅后端。
+
 ```dotenv
 CHATGPT_ENABLED=true            # 可选：强制启用（还没登录时也能先把 provider 挂上）
 CHATGPT_AUTH_FILE=              # 可选：覆盖 auth.json 路径
@@ -326,15 +337,30 @@ CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
 - 订阅额度耗尽（429 `usage_limit_reached`）**不重试、不自动切到付费 provider**，直接返回错误：
   静默回退会替你花钱。
 
-Codex 侧配置（`~/.codex/config.toml`）：
+Codex 侧配置（`~/.codex/config.toml`）：订阅和国内模型都走同一个 provider，
+切换时只换 `model`，网关按 slug 决定路由——显式列出的国内模型优先，其余（GPT 系列）进订阅后端。
 
 ```toml
-[model_providers.subscription]
-name = "subscription"
+[model_providers.local-gateway]
+name = "Local LLM Gateway"
 base_url = "http://localhost:8090/v1"
 wire_api = "responses"
-env_key = "GATEWAY_TOKEN"   # 网关自己的鉴权 token，不是 ChatGPT 的
+env_key = "CODEX_GATEWAY_TOKEN"   # 网关自己的鉴权 token，不是 ChatGPT 的
+
+# 国内模型（按 token 计费，受 BUDGET_MONTHLY_LIMIT 约束）
+[profiles.ds]
+model = "deepseek-v4.1-flash-1017"
+model_provider = "local-gateway"
+
+# GPT 订阅模型（0 成本记账，不受预算守卫影响）
+[profiles.gpt]
+model = "gpt-5-codex"      # 登录后按 Codex 实际目录里的 slug 填
+model_provider = "local-gateway"
 ```
+
+用 `codex --profile ds` / `codex --profile gpt` 切换（字段以你升级后的 Codex 为准）。
+桌面版的模型选择器读 `model_catalog_json`，要在里面能选到 GPT 模型，需要把对应 slug 也加进
+`~/.codex/models.json`；网关侧不依赖这个文件，任何 slug 都能路由。
 
 ## 测试与验收
 
@@ -347,7 +373,7 @@ go test ./...
 
 ### 手动验收清单
 
-1. `docker compose up --build`，`curl /healthz` 返回 `{"status":"ok"}`。
+1. `docker compose up --build`，`curl /healthz` 返回 `{"status":"ok","providers":[...]}`，`providers` 里能看到已挂载的后端。
 2. 用真实 key 发一次非流式 + 一次流式请求，确认有回复。
 3. 访问 `/v1/admin/usage`，确认出现用量记录与当月成本；重复发一次相同请求触发缓存命中，确认用量记录出现 `cache_hit=true`（且 `saved_cost` / `month_saved` 大于 0）。
 4. 带 token 访问 `/metrics`，确认 `gateway_requests_total` 等指标有数；不带 token 应返回 401。
