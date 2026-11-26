@@ -101,7 +101,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	registerModels(v1, models)
 	registerAdmin(v1, repo)
 	registerPricing(v1)
-	registerSummary(v1, repo, s)
+	registerSummary(v1, repo, s, providers...)
 	registerRequests(v1, repo)
 	registerHealth(v1, m)
 	hub := newUsageHub()

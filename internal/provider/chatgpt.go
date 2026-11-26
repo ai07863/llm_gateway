@@ -30,6 +30,7 @@ const (
 // persists responses, so non-streaming callers are served by aggregating the
 // terminal SSE event locally.
 type chatGPTProvider struct {
+	quota        quotaStore
 	cfg          config.ProviderConfig
 	client       *http.Client
 	streamClient *http.Client
@@ -105,6 +106,75 @@ func ChatGPTAccountID(token string) string {
 	return claims.AccountID
 }
 
+// sanitizeInputItems normalizes input history that was produced by a
+// non-OpenAI provider before it is replayed to the ChatGPT backend:
+//
+//   - reasoning items: the backend rejects non-empty plaintext "content"
+//     ("array ... maximum length 0"). DashScope emits reasoning_text, so a
+//     conversation started on DeepSeek and continued on a GPT model carries
+//     content the backend refuses. The backend ignores plaintext reasoning
+//     content anyway, so emptying it keeps the request valid.
+//   - custom_tool_call items: the backend requires ids to begin with "ctc".
+//     Ids copied from another provider may not; the id is not needed to
+//     correlate the call (the output references call_id), so drop it.
+//
+// Both normalizations only affect the upstream request, not what the caller
+// receives.
+func sanitizeInputItems(m map[string]json.RawMessage) {
+	raw, ok := m["input"]
+	if !ok {
+		return
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		// input may be a plain string; leave it untouched.
+		return
+	}
+	changed := false
+	for i, item := range items {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(item, &obj); err != nil {
+			continue
+		}
+		var typ string
+		if t, ok := obj["type"]; ok {
+			_ = json.Unmarshal(t, &typ)
+		}
+		itemChanged := false
+		switch typ {
+		case "reasoning":
+			if c, ok := obj["content"]; ok && string(c) != "[]" && string(c) != "null" {
+				obj["content"] = json.RawMessage("[]")
+				itemChanged = true
+			}
+		case "custom_tool_call":
+			if idRaw, ok := obj["id"]; ok {
+				var id string
+				_ = json.Unmarshal(idRaw, &id)
+				if !strings.HasPrefix(id, "ctc") {
+					delete(obj, "id")
+					itemChanged = true
+				}
+			}
+		}
+		if !itemChanged {
+			continue
+		}
+		nb, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		items[i] = nb
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if nb, err := json.Marshal(items); err == nil {
+		m["input"] = nb
+	}
+}
+
 // newRequest builds the upstream call, always as a stream because the backend
 // rejects non-streaming requests.
 func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest, token, accountID string) (*http.Request, error) {
@@ -115,6 +185,7 @@ func (p *chatGPTProvider) newRequest(ctx context.Context, req ResponsesRequest, 
 	if m == nil {
 		m = map[string]json.RawMessage{}
 	}
+	sanitizeInputItems(m)
 	model, err := json.Marshal(req.Model)
 	if err != nil {
 		return nil, err
@@ -268,6 +339,9 @@ func (p *chatGPTProvider) openStream(ctx context.Context, req ResponsesRequest) 
 			}
 			continue
 		}
+		if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusTooManyRequests {
+			p.quota.headers(httpReq.Header.Get("chatgpt-account-id"), res.Header)
+		}
 		if res.StatusCode >= 400 {
 			b, _ := io.ReadAll(res.Body)
 			res.Body.Close()
@@ -355,6 +429,8 @@ func (p *chatGPTProvider) ResponsesStream(ctx context.Context, req ResponsesRequ
 				continue
 			}
 			switch ev.Type {
+			case "codex.rate_limits":
+				p.quota.event(res.Request.Header.Get("chatgpt-account-id"), payload)
 			case "response.completed", "response.incomplete":
 				terminal = true
 				final = ev.Response

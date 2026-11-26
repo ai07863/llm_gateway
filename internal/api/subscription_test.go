@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -34,6 +36,79 @@ func postJSON(t *testing.T, r http.Handler, path, body string) *httptest.Respons
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
+}
+
+func TestSubscriptionQuotaFromResponses(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			w.Header().Set("x-codex-primary-used-percent", "100")
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":{"code":"usage_limit_reached"}}`)
+			return
+		}
+		w.Header().Set("x-codex-primary-used-percent", "12.5")
+		w.Header().Set("x-codex-primary-window-minutes", "300")
+		w.Header().Set("x-codex-primary-reset-at", "1800000000")
+		w.Header().Set("x-codex-secondary-used-percent", "NaN")
+		io.WriteString(w, sseFrames(
+			`{"type":"codex.rate_limits","rate_limits":{"secondary":{"used_percent":0,"window_minutes":10080,"reset_at":1800500000}}}`,
+			`{"type":"codex.rate_limits","metered_limit_name":"other","rate_limits":{"primary":{"used_percent":70}}}`,
+			`{"type":"response.completed","response":{"id":"quota","model":"gpt-5-codex"}}`,
+		))
+	}))
+	defer up.Close()
+	router := NewRouter(subscriptionSettings("file:sub_quota?mode=memory&cache=shared", up.URL))
+	type window struct {
+		Remaining *float64  `json:"remaining_percent"`
+		Minutes   int       `json:"window_minutes"`
+		Reset     int64     `json:"reset_at"`
+		Updated   time.Time `json:"updated_at"`
+	}
+	type snapshot struct{ Primary, Secondary *window }
+	read := func() snapshot {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/v1/admin/summary", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var body struct {
+			Quotas map[string]snapshot `json:"codex_quota"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		q, ok := body.Quotas["chatgpt"]
+		if !ok {
+			t.Fatal("configured subscription missing from summary")
+		}
+		return q
+	}
+	if q := read(); q.Primary != nil || q.Secondary != nil || calls.Load() != 0 {
+		t.Fatal("expected empty passive snapshot")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5-codex","input":"first","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok")
+	w := newCloseNotifierRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "codex.rate_limits") {
+		t.Fatal(w.Body.String())
+	}
+	q := read()
+	if p := q.Primary; p == nil || p.Remaining == nil || *p.Remaining != 87.5 || p.Minutes != 300 || p.Reset != 1800000000 || p.Updated.IsZero() {
+		t.Fatalf("bad primary: %+v", p)
+	}
+	if s := q.Secondary; s == nil || s.Remaining == nil || *s.Remaining != 100 || s.Minutes != 10080 || s.Reset != 1800500000 || s.Updated.IsZero() {
+		t.Fatalf("bad secondary: %+v", s)
+	}
+	if w := postJSON(t, router, "/v1/responses", `{"model":"gpt-5-codex","input":"second"}`); w.Code != 429 {
+		t.Fatalf("want 429, got %d", w.Code)
+	}
+	latest := read()
+	if latest.Primary == nil || latest.Primary.Remaining == nil || *latest.Primary.Remaining != 0 || latest.Secondary == nil || latest.Secondary.Updated != q.Secondary.Updated || calls.Load() != 2 {
+		t.Fatalf("unexpected snapshot after 429: %+v, calls=%d", latest, calls.Load())
+	}
 }
 
 // sseFrames renders data frames the way the ChatGPT backend sends them.

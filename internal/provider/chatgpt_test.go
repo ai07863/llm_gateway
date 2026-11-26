@@ -151,6 +151,94 @@ func TestChatGPTResponsesInjectsHeadersAndAggregates(t *testing.T) {
 	}
 }
 
+func TestChatGPTStripsReasoningInputContent(t *testing.T) {
+	var gotInput []map[string]json.RawMessage
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		if err := json.Unmarshal(body["input"], &gotInput); err != nil {
+			t.Errorf("upstream input not an array: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\n")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"r","usage":{"total_tokens":1}}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	p := newTestChatGPT(config.ProviderConfig{Name: "chatgpt", Kind: "chatgpt", BaseURL: srv.URL, APIKey: "opaque"})
+	raw := []byte(`{"model":"gpt-6.2-astra","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
+		`{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thinking"}],"encrypted_content":null},` +
+		`{"type":"reasoning","id":"rs_2","summary":[],"content":[]},` +
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
+	ch, err := p.ResponsesStream(context.Background(), ResponsesRequest{Model: "gpt-6.2-astra", Stream: true, Raw: raw})
+	if err != nil {
+		t.Fatalf("ResponsesStream: %v", err)
+	}
+	for range ch {
+	}
+
+	if len(gotInput) != 4 {
+		t.Fatalf("upstream input has %d items, want 4", len(gotInput))
+	}
+	if string(gotInput[1]["content"]) != "[]" {
+		t.Errorf("reasoning content not stripped: %s", string(gotInput[1]["content"]))
+	}
+	if string(gotInput[2]["content"]) != "[]" {
+		t.Errorf("empty reasoning content changed: %s", string(gotInput[2]["content"]))
+	}
+	if !strings.Contains(string(gotInput[0]["content"]), "input_text") {
+		t.Errorf("non-reasoning content must be preserved: %s", string(gotInput[0]["content"]))
+	}
+	if !strings.Contains(string(gotInput[3]["content"]), "output_text") {
+		t.Errorf("assistant content must be preserved: %s", string(gotInput[3]["content"]))
+	}
+}
+
+func TestChatGPTSanitizesCustomToolCallIDs(t *testing.T) {
+	var gotInput []map[string]json.RawMessage
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		_ = json.Unmarshal(body["input"], &gotInput)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\n")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"r","usage":{"total_tokens":1}}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	p := newTestChatGPT(config.ProviderConfig{Name: "chatgpt", Kind: "chatgpt", BaseURL: srv.URL, APIKey: "opaque"})
+	raw := []byte(`{"model":"gpt-6.2-astra","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
+		`{"type":"custom_tool_call","id":"msg_bad-id","call_id":"call_1","name":"exec","input":"{}"},` +
+		`{"type":"custom_tool_call","id":"ctc_good","call_id":"call_2","name":"exec","input":"{}"},` +
+		`{"type":"custom_tool_call_output","call_id":"call_1","output":"ok"},` +
+		`{"type":"custom_tool_call_output","call_id":"call_2","output":"ok"}]}`)
+	ch, err := p.ResponsesStream(context.Background(), ResponsesRequest{Model: "gpt-6.2-astra", Stream: true, Raw: raw})
+	if err != nil {
+		t.Fatalf("ResponsesStream: %v", err)
+	}
+	for range ch {
+	}
+
+	if len(gotInput) != 5 {
+		t.Fatalf("upstream input has %d items, want 5", len(gotInput))
+	}
+	if _, ok := gotInput[1]["id"]; ok {
+		t.Errorf("non-ctc custom_tool_call id should be dropped, got %s", string(gotInput[1]["id"]))
+	}
+	if string(gotInput[1]["call_id"]) != `"call_1"` {
+		t.Errorf("call_id must be preserved: %s", string(gotInput[1]["call_id"]))
+	}
+	if string(gotInput[2]["id"]) != `"ctc_good"` {
+		t.Errorf("valid ctc id must be preserved: %s", string(gotInput[2]["id"]))
+	}
+}
+
 func TestChatGPTStreamForwardsFramesVerbatim(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

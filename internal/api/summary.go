@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"llm-gateway/internal/config"
+	"llm-gateway/internal/provider"
 	"llm-gateway/internal/usage"
 )
 
@@ -22,10 +23,11 @@ type budgetStatus struct {
 
 type summaryResponse struct {
 	usage.Summary
-	Budget budgetStatus `json:"budget"`
+	Budget     budgetStatus                   `json:"budget"`
+	CodexQuota map[string]provider.CodexQuota `json:"codex_quota,omitempty"`
 }
 
-func registerSummary(v1 *gin.RouterGroup, repo usage.Repo, s config.Settings) {
+func registerSummary(v1 *gin.RouterGroup, repo usage.Repo, s config.Settings, providers ...provider.Provider) {
 	v1.GET("/admin/summary", func(c *gin.Context) {
 		month := c.DefaultQuery("month", usage.CurrentMonth())
 		if _, err := time.Parse("2006-01", month); err != nil {
@@ -52,6 +54,15 @@ func registerSummary(v1 *gin.RouterGroup, repo usage.Repo, s config.Settings) {
 			budget.Degraded = cost >= budget.Limit*budget.SoftRatio && cost < budget.Limit
 			budget.Rejected = cost >= budget.Limit
 		}
-		c.JSON(http.StatusOK, summaryResponse{Summary: summary, Budget: budget})
+		var quotas map[string]provider.CodexQuota
+		for _, p := range providers {
+			if source, ok := p.(interface{ CodexQuota() provider.CodexQuota }); ok {
+				if quotas == nil {
+					quotas = make(map[string]provider.CodexQuota)
+				}
+				quotas[p.Name()] = source.CodexQuota()
+			}
+		}
+		c.JSON(http.StatusOK, summaryResponse{Summary: summary, Budget: budget, CodexQuota: quotas})
 	})
 }

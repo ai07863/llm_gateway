@@ -40,6 +40,8 @@
   .empty { color:var(--muted); padding:20px; text-align:center; }
   .hidden { display:none !important; }
   #budget-text { margin-bottom:2px; }
+  #quota-windows { display:flex; flex-wrap:wrap; gap:12px 32px; }
+  #quota-windows strong { display:block; margin:4px 0; font-variant-numeric:tabular-nums; }
 </style>
 </head>
 <body>
@@ -74,6 +76,11 @@
     <h2>预算</h2>
     <div id="budget-text" class="muted">-</div>
     <div class="budget-bar"><div id="budget-fill" class="budget-fill"></div></div>
+  </section>
+
+  <section id="quota-card" class="card hidden">
+    <h2>Codex 订阅剩余额度</h2>
+    <div id="quota-windows"></div>
   </section>
 
   <section class="grid2">
@@ -369,6 +376,38 @@ function renderBudget(s) {
   }
 }
 
+function quotaPeriod(minutes, fallback) {
+  if (!minutes) return fallback;
+  if (minutes % 1440 === 0) return (minutes / 1440) + ' 天';
+  if (minutes % 60 === 0) return (minutes / 60) + ' 小时';
+  return minutes + ' 分钟';
+}
+
+function renderQuota(quotas) {
+  const providers = Object.entries(quotas || {});
+  $('quota-card').classList.toggle('hidden', !providers.length);
+  const rows = [];
+  for (const [provider, quota] of providers) {
+    const prefix = providers.length > 1 ? esc(provider) + ' · ' : '';
+    if (!quota.primary && !quota.secondary) {
+      rows.push('<div class="muted">' + prefix + '暂无数据，等待经过网关的 Codex 请求返回额度。</div>');
+      continue;
+    }
+    for (const [key, label] of [['primary', '主窗口'], ['secondary', '次窗口']]) {
+      const w = quota[key];
+      if (!w) continue;
+      const reset = w.reset_at ? new Date(w.reset_at * 1000) : null;
+      const expired = reset && reset.getTime() <= Date.now();
+      const remaining = expired ? '已到重置时间，等待更新' : '剩余 ' + w.remaining_percent.toLocaleString('zh-CN') + '%';
+      const resetText = reset ? '重置于 ' + reset.toLocaleString('zh-CN') : '重置时间未知';
+      rows.push('<div>' + prefix + quotaPeriod(w.window_minutes, label) +
+        '<strong>' + remaining + '</strong><div class="muted">' + resetText +
+        ' · 更新于 ' + new Date(w.updated_at).toLocaleString('zh-CN') + '</div></div>');
+    }
+  }
+  $('quota-windows').innerHTML = rows.join('');
+}
+
 function renderProviders(s) {
   const total = (s.by_provider || []).reduce((sum, p) => sum + num(p.cost), 0);
   const tb = $('providers').querySelector('tbody');
@@ -394,6 +433,7 @@ function renderSummary(s) {
   S.summary = s;
   renderKpis(s);
   renderBudget(s);
+  renderQuota(s.codex_quota);
   renderProviders(s);
   fillSelect('f-provider', (s.by_provider || []).map((p) => p.provider).filter(Boolean), '全部供应商');
   fillSelect('f-model', (s.by_model || []).map((m) => m.model).filter(Boolean), '全部模型');
