@@ -1,0 +1,394 @@
+# llm-gateway
+
+一个用 Go 编写的 **LLM 统一网关**：提供 OpenAI 兼容的统一入口，把请求转发到多个大模型 provider，并附带成本可见性与预算护栏。
+
+## 为什么做这个（动机）
+
+我在多个项目里同时使用 DeepSeek、OpenAI、通义、智谱等大模型 API，实际痛点很集中：
+
+1. **配置分散**：每个 provider 的 key、base_url、调用方式散落在各个项目里，改一处要动多处。
+2. **成本不透明**：每次调用花了多少钱、用了多少 token，完全看不到。
+3. **重复造轮子**：重试、超时、限流、故障切换，每个项目都要重写一遍。
+4. **重复付费**：相同或相似的问题反复问，重复花钱。
+
+于是我做了这个网关：**所有 AI 项目都指向它**——既能统一转发到任意 provider，又能看到成本、控制花费，并在主 provider 挂掉时自动切换。
+
+## 功能特性
+
+- **OpenAI 兼容 API**：`POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`GET /v1/models`。
+- **Responses API 透传**：`POST /v1/responses` 支持非流式与 SSE 流式、工具调用和上游 4xx 原样透传；可直接作为 Codex 0.166 的 `wire_api = "responses"` 后端。
+- **多 provider 转发 + 故障转移**：主 provider 遇到**可重试错误**（网络 / 超时 / 5xx / 429）时，先在**同一 provider** 上做指数退避重试（默认 3 次），仍失败才切换到备用 provider；备用 provider 使用**其自身配置的模型**；**不可重试错误**（其它 4xx）直接返回，不切换；全部失败返回 `502`。
+- **成本 / Token 落库**：每次调用写入 SQLite，可通过 `/v1/admin/usage` 查询历史用量与当月成本。
+- **预算护栏**：当月花费接近上限时**降级**到便宜模型，超上限时**拒绝**（`429`）；降级只在存在**更便宜的、已配置的模型**时发生，否则保持原模型不变。
+- **降本缓存**：精确缓存（request hash）+ 语义缓存（embedding 余弦相似度）；命中会写入用量记录（`cache_hit=true`）并按**原模型价格**计算 `saved_cost`，`/v1/admin/usage` 返回 `month_saved`。
+- **分时计价与价格热更新**：价格表支持高峰/空闲两档价（按请求时刻、北京时间判定），并可从 `PRICING_URL` 指向的 JSON 启动时 + 定时热更新，无需重编译；不配置则用内置默认价。
+- **可观测**：Prometheus `/metrics` + 极简用量看板页 `/`。
+- **固定 token 鉴权**：防止网关裸奔，`Authorization: Bearer <GATEWAY_TOKEN>`。
+
+## 架构
+
+```
+[上游: AI 应用 / OpenAI SDK / curl]
+        │  OpenAI 兼容 REST + SSE
+┌───────▼──────────────────────────────────────┐
+│  API 层 (Gin)                                   │
+│   POST /v1/chat/completions  (SSE)              │
+│   GET  /v1/models                               │
+│   GET  /v1/admin/usage  GET /metrics  /healthz  │
+│   GET  /  (用量看板)                             │
+│   中间件: 鉴权(固定 token) / RequestID / recover │
+├───────────────────────────────────────────────┤
+│  业务编排                                       │
+│   缓存(精确→语义) → 预算(放行/降级/拒绝)         │
+│   → 路由 + 故障转移 → 调用上游                   │
+│   → 计量落库(SQLite) + 指标(Prometheus)          │
+├───────────────────────────────────────────────┤
+│  基础设施                                       │
+│   Provider(OpenAI 兼容, stdlib net/http)        │
+│   UsageRepo(modernc.org/sqlite)  Metrics        │
+└───────────────────────────────────────────────┘
+```
+
+一次请求的数据流：**鉴权 → request_id → 精确缓存 → 语义缓存 → 预算校验 → 路由 → 调用(失败则重试/切换备用) → 输出 → 落库 + 打指标 + 写回缓存**。
+
+目录结构：
+
+```
+llm-gateway/
+  cmd/server/main.go        # 装配依赖 + 启动 HTTP
+  internal/
+    api/                    # Gin handler + 中间件 + 内嵌看板
+    proxy/                  # 转发编排 + 故障转移
+    provider/               # OpenAI 兼容适配 (接口 + 实现)
+    cache/                  # 精确缓存 + 语义缓存
+    budget/                 # 预算规则
+    usage/                  # SQLite 记录 + 查询
+    metrics/                # Prometheus 指标
+    pricing/                # 模型单价表
+    config/                 # 配置加载
+  configs/.env.example      # 配置样例
+  tests/                    # 集成测试
+  Dockerfile
+  docker-compose.yml
+```
+
+## 快速开始
+
+### 最快上手（TL;DR）
+
+```bash
+cp configs/.env.example .env              # 填 DASHSCOPE_API_KEY 和自定义 GATEWAY_TOKEN
+docker compose up --build                 # 启动网关，监听 :8080
+pip install openai && python examples/python_openai_client.py   # 跑示例（先设 GATEWAY_TOKEN）
+```
+
+Windows 一键启动（读取 `.env` 的 `LISTEN_ADDR`、编译、后台启动，并打印免填 token 的看板链接）：
+
+```powershell
+.\start.cmd            # 或: powershell -ExecutionPolicy Bypass -File scripts\start.ps1
+.\scripts\stop.ps1     # 停止
+.\status.cmd           # 查看端口 / PID / 健康状态
+```
+
+登录自启 + 崩溃自动拉起（可选，计划任务，无需第三方工具）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1              # 默认注册计划任务（需管理员）
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -StartupFolder  # 免管理员：写入用户启动文件夹
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-autostart.ps1
+```
+
+守护进程（`scripts\supervise.ps1`）的行为：
+
+- 单实例锁：重复启动的守护进程会直接退出，不会出现两个守护抢着拉起网关。
+- 日志：`bin\supervisor.log`，超过 1MB 自动轮转为 `bin\supervisor.log.old`。
+- `start.ps1` 释放端口时只结束**本目录的** `bin\gateway.exe`，不会误杀 `go` / Docker 等进程；其它占用需显式加 `-Force`（会提示 Docker 转发风险）。
+
+> 端口被占用时脚本会直接报出占用进程。若 `:8080` 被 Docker 转发占用（`/healthz` 也会返回 ok，容易误判），把 `.env` 的 `LISTEN_ADDR` 改成其它端口（如 `:8090`）并同步修改客户端 baseURL。
+> 客户端（如 opencode）只在发送请求时才连接网关，**重启网关不需要重启客户端**；只有修改了客户端配置才需要重启客户端。
+> 注意：若你的 AI 助手本身也走这个网关，重启网关会中断它正在进行的请求，先确认再操作。
+
+### 1. 准备配置
+
+```bash
+cp configs/.env.example .env
+```
+
+编辑 `.env`，至少填入一个 provider 的 key，并把 `GATEWAY_TOKEN` 改成你自己的。默认示例走阿里云 DashScope（通义千问）的 OpenAI 兼容端点：
+
+```dotenv
+GATEWAY_TOKEN=change-me
+DASHSCOPE_API_KEY=sk-xxxxxxxx
+DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+DASHSCOPE_MODEL=qwen-plus
+DASHSCOPE_EMBED_MODEL=text-embedding-v3
+```
+
+如需 DeepSeek / OpenAI，另填 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 即可（见 `configs/.env.example`）。
+
+一个 provider 可以挂多个模型：用 `DASHSCOPE_MODELS` / `DEEPSEEK_MODELS` / `OPENAI_MODELS`（逗号分隔）追加，主模型自动包含。追加的模型会出现在 `/v1/models`，请求时按所属 provider 路由；未登记的模型仍会落到第一个 provider（兼容旧行为）。
+
+```dotenv
+DASHSCOPE_MODELS=deepseek-v4.1-flash,deepseek-v4.1-flash-1017
+```
+
+### 2. 用 Docker 一键启动
+
+```bash
+docker compose up --build
+```
+
+服务监听 `http://localhost:8080`。数据（SQLite）持久化在命名卷 `gateway_data` 中，容器内路径 `/app/data/gateway.db`。
+
+> 构建时默认使用 `GOPROXY=https://goproxy.cn,direct`（便于国内网络拉取依赖）。若处于其它网络环境，可用环境变量覆盖：
+> `GOPROXY=https://proxy.golang.org,direct docker compose build`。
+
+### 3. 本地运行（不用 Docker）
+
+```bash
+go run ./cmd/server
+```
+
+配置全部来自环境变量（`GATEWAY_TOKEN`、`DB_PATH`、`*_API_KEY` 等）。启动时若当前工作目录存在 `.env`，会被自动加载；不存在则直接从 shell 环境读取。当前**不**支持 YAML 配置文件（`configs/config.yaml` 尚未实现）。
+
+数据保留：`RETENTION_DAYS`（默认 `0` = 永久保留）。设为正数时，网关启动时及之后每天清理早于该天数的用量记录，避免 SQLite 无限增长。文件库自动启用 WAL + `busy_timeout=5000`，看板读取不会阻塞写入（`:memory:` 测试库仍用单连接）。
+
+## API 示例
+
+### 非流式
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen-plus",
+    "messages": [{"role": "user", "content": "用一句话解释什么是网关"}]
+  }'
+```
+
+### 流式（SSE）
+
+```bash
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen-plus",
+    "stream": true,
+    "messages": [{"role": "user", "content": "写一个 Go 的 hello world"}]
+  }'
+```
+
+请求体与响应体均与 OpenAI Chat Completions 兼容，因此可以直接把 OpenAI SDK 的 `base_url` 指向本网关。
+
+### 其他端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/chat/completions` | 对话补全（`stream: true` 时走 SSE） |
+| POST | `/v1/responses` | OpenAI Responses API 透传（支持流式与工具调用） |
+| POST | `/v1/embeddings` | 文本向量化（`input` 可以是字符串或字符串数组） |
+| GET | `/v1/models` | 列出已配置的模型 |
+| GET | `/v1/admin/usage` | 用量查询：当月成本 `month_cost`、当月节省 `month_saved` + 最近记录 `records` |
+| GET | `/v1/admin/pricing` | 查看当前价格表（`source` / `last_refresh` / `models`） |
+| GET | `/metrics` | Prometheus 指标（需 `Authorization: Bearer <token>`） |
+| GET | `/` | 极简用量看板页 |
+| GET | `/healthz` | 健康检查 |
+
+`/v1/admin/usage` 示例：
+
+```bash
+curl http://localhost:8080/v1/admin/usage -H "Authorization: Bearer change-me"
+```
+
+```json
+{
+  "month_cost": 0.0123,
+  "month_saved": 0.0004,
+  "records": [
+    {"id": "...", "model": "qwen-plus", "provider": "cache",
+     "prompt_tokens": 20, "completion_tokens": 40, "cost": 0, "saved_cost": 0.00003,
+     "cache_hit": true, "created_at": "..."}
+  ]
+}
+```
+
+`/metrics` 需要鉴权（与 `/v1` 相同的 token），未带 token 返回 401：
+
+```bash
+curl http://localhost:8090/metrics -H "Authorization: Bearer <token>"
+```
+
+Prometheus 抓取配置示例：
+
+```yaml
+scrape_configs:
+  - job_name: llm-gateway
+    authorization:
+      credentials: <token>
+    static_configs:
+      - targets: ["localhost:8090"]
+```
+
+暴露的关键指标：
+
+- `gateway_requests_total{provider,status}`：按 provider / 状态码的请求计数。
+- `gateway_request_duration_seconds{provider}`：调用延迟直方图（分桶 0.05s–120s）。
+- `gateway_tokens_total{provider,kind}`：按 provider 累计的 prompt / completion token。
+
+## 接入自己的项目
+
+网关是 OpenAI 兼容的，所以任何支持自定义 `base_url` 的客户端都能接入：**base_url 指向网关，api_key 填 `GATEWAY_TOKEN`**。
+
+Python：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://localhost:8080/v1",   # 指向网关
+    api_key="my-secret-123",               # 即你的 GATEWAY_TOKEN
+)
+
+resp = client.chat.completions.create(
+    model="qwen-plus",
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(resp.choices[0].message.content)
+```
+
+Node.js：
+
+```js
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "http://localhost:8080/v1",
+  apiKey: process.env.GATEWAY_TOKEN,
+});
+
+const resp = await client.chat.completions.create({
+  model: "qwen-plus",
+  messages: [{ role: "user", content: "你好" }],
+});
+console.log(resp.choices[0].message.content);
+```
+
+Codex 0.166 可以直接使用 Responses 协议：在 `~/.codex/config.toml` 中把
+`model_provider` 的 `base_url` 指向 `http://127.0.0.1:8090/v1`，并设置
+`wire_api = "responses"`。
+
+完整可运行的最小示例见 [`examples/python_openai_client.py`](examples/python_openai_client.py)。
+
+接入后，你的多个 AI 项目都只需指向这一个网关，无需各自保存 provider 的 key；成本、预算、缓存与故障转移都由网关统一处理。
+
+## ChatGPT 订阅后端（自用）
+
+除了按 token 计费的 API key provider，网关还能挂一个 **ChatGPT 订阅**后端：用 `codex login` 得到的
+OAuth 凭据走 `https://chatgpt.com/backend-api/codex/responses`，把订阅额度接进同一个入口。
+
+**默认不需要手工粘贴 token**：网关启动时会读 `~/.codex/auth.json`（`CODEX_HOME` 存在时读
+`$CODEX_HOME/auth.json`），发现登录态就自动挂上 `chatgpt` provider。access token 快过期或用上游
+401 拒绝时，用同一个 `refresh_token` 调 `https://auth.openai.com/oauth/token` 续期，把轮换后的
+token 存到 `chatgpt-token.json`（已 gitignore，权限 0600）。所以典型流程是：
+
+```bash
+codex login                 # 只做一次
+# 重启网关
+./start.cmd
+```
+
+重启后不用网关 token 就能确认有没有挂上：
+
+```powershell
+curl http://localhost:8090/healthz
+# {"status":"ok","providers":[{"name":"dashscope"},{"name":"deepseek"},{"name":"chatgpt","subscription":true}]}
+```
+
+`start.cmd` 也会直接打印 `ChatGPT 订阅: 已检测到登录态 (...)` 或提示还没登录。
+带 token 再查 `/v1/models`，看到 `gpt-5-codex` 即说明订阅后端已就绪；它只是展示名，
+Codex 发任意 slug 都会路由给订阅后端。
+
+```dotenv
+CHATGPT_ENABLED=true            # 可选：强制启用（还没登录时也能先把 provider 挂上）
+CHATGPT_AUTH_FILE=              # 可选：覆盖 auth.json 路径
+CHATGPT_TOKEN_CACHE=chatgpt-token.json  # 续期后的凭据副本
+CHATGPT_AUTH_WRITEBACK=false    # true 时把轮换后的 token 写回 auth.json
+CHATGPT_MODEL=gpt-5-codex       # /v1/models 里展示的主模型
+CHATGPT_MODELS=gpt-5,gpt-5.1-codex      # 额外展示的模型
+CHATGPT_USER_AGENT=             # 可选：覆盖上游 User-Agent（默认透传客户端的）
+CHATGPT_BETA=                   # 可选：覆盖 OpenAI-Beta；设为 off 则完全不发该头
+```
+
+订阅 provider 对任意 model slug 都放行（`AnyModel`）：Codex 的模型目录随版本变化，
+写死 slug 会在你升级 CLI 后失效；真正的校验交给上游。
+
+行为约定：
+
+- 该 provider **只实现 `/v1/responses`**；`/v1/chat/completions` 打到订阅模型会直接返回 400，
+  既不做协议翻译，也不会在 failover 里悄悄换成付费 provider。
+- 上游只支持 SSE，所以非流式 `/v1/responses` 请求会由网关**内部聚合**流式结果后返回完整 JSON。
+- 请求会自动补 `chatgpt-account-id`（从 token 的 JWT claim 解析，可用 `CHATGPT_ACCOUNT_ID` 覆盖）、
+  `originator: codex_cli_rs`、`OpenAI-Beta`、`store:false`，并强制 `stream:true`；
+  客户端的 `session_id` / `conversation_id` 头会原样转发。
+- `User-Agent` 优先透传 Codex 自己发的 `codex_cli_rs/<version>`（其次 `CHATGPT_USER_AGENT`，
+  最后是内置默认值）——订阅后端在边缘会拒绝 `Go-http-client` 这类通用 UA。
+  另外只透传 `x-codex-beta-features` / `x-codex-turn-state` / `x-codex-routing-hint` /
+  `x-codex-parent-thread-id` 四个头，其余客户端头一律不转发。
+- 凭据缺失时返回 401 + OpenAI 错误形状（`authentication_error`），提示重新 `codex login`，
+  不会静默回退到付费 provider。
+- 用量按 **0 成本** 记账（token 数照记），且不受 `BUDGET_MONTHLY_LIMIT` 的降级/拦截影响——
+  包月额度不按 token 计费，把它算进月度花费会让预算判断失真。
+- 订阅额度耗尽（429 `usage_limit_reached`）**不重试、不自动切到付费 provider**，直接返回错误：
+  静默回退会替你花钱。
+
+Codex 侧配置（`~/.codex/config.toml`）：订阅和国内模型都走同一个 provider，
+切换时只换 `model`，网关按 slug 决定路由——显式列出的国内模型优先，其余（GPT 系列）进订阅后端。
+
+```toml
+[model_providers.local-gateway]
+name = "Local LLM Gateway"
+base_url = "http://localhost:8090/v1"
+wire_api = "responses"
+env_key = "CODEX_GATEWAY_TOKEN"   # 网关自己的鉴权 token，不是 ChatGPT 的
+
+# 国内模型（按 token 计费，受 BUDGET_MONTHLY_LIMIT 约束）
+[profiles.ds]
+model = "deepseek-v4.1-flash-1017"
+model_provider = "local-gateway"
+
+# GPT 订阅模型（0 成本记账，不受预算守卫影响）
+[profiles.gpt]
+model = "gpt-5-codex"      # 登录后按 Codex 实际目录里的 slug 填
+model_provider = "local-gateway"
+```
+
+用 `codex --profile ds` / `codex --profile gpt` 切换（字段以你升级后的 Codex 为准）。
+桌面版的模型选择器读 `model_catalog_json`，要在里面能选到 GPT 模型，需要把对应 slug 也加进
+`~/.codex/models.json`；网关侧不依赖这个文件，任何 slug 都能路由。
+
+## 测试与验收
+
+```bash
+go test ./...
+```
+
+- 领域逻辑（预算规则、成本计算、缓存匹配、故障转移）有单元测试。
+- `tests/integration_test.go` 用一个 `httptest` 假上游跑通全链路：`NewRouter` 装配 → 鉴权 → 转发到 fake provider → 断言返回内容。
+
+### 手动验收清单
+
+1. `docker compose up --build`，`curl /healthz` 返回 `{"status":"ok","providers":[...]}`，`providers` 里能看到已挂载的后端。
+2. 用真实 key 发一次非流式 + 一次流式请求，确认有回复。
+3. 访问 `/v1/admin/usage`，确认出现用量记录与当月成本；重复发一次相同请求触发缓存命中，确认用量记录出现 `cache_hit=true`（且 `saved_cost` / `month_saved` 大于 0）。
+4. 带 token 访问 `/metrics`，确认 `gateway_requests_total` 等指标有数；不带 token 应返回 401。
+5. 打开 `/`，确认看板能出图。
+
+## 技术栈与取舍
+
+- **Go + Gin**：唯一 Web 框架，SSE 用 `c.Stream`。
+- **上游转发用标准库 `net/http`**：直接反向代理，不引任何 LLM SDK。
+- **`modernc.org/sqlite`（纯 Go，无 CGO）**：单文件、零依赖，容器内 `CGO_ENABLED=0` 也能跑。
+- **不引 Redis / ORM**：单用户场景 SQLite + 内存足够，减少部署依赖。
+- **单用户定位**：不做多租户 / 计费后台，把精力集中在网关核心与成本护栏。
