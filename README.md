@@ -242,6 +242,8 @@ scrape_configs:
 - `gateway_stream_attempts_total{protocol,provider}`：流式上游尝试次数，包含首帧前失败的尝试，用于观察故障转移的真实开销。
 - `gateway_stream_first_event_seconds{protocol,provider}`：从请求开始到首个 SSE 事件转发的耗时。
 - `gateway_stream_first_text_seconds{protocol,provider}`：从请求开始到首个非空文本增量的耗时（Chat 看 `content`，Responses 看 `response.output_text.delta`）。
+- `gateway_stream_breaker_open{protocol,provider}`：`1` 表示该协议/provider 的流式熔断器正在拒绝新尝试，`0` 表示闭合。
+- `gateway_stream_breaker_failures{protocol,provider}`：连续流式失败数，达到阈值后熔断器打开，成功探针后归零。
 
 ## 故障注入基准
 

@@ -101,3 +101,29 @@ func TestStreamBreakerAdmitsOneConcurrentProbe(t *testing.T) {
 	b.finish(<-admitted, breakerSuccess, now)
 	mustAcquireBreaker(t, b, "p", now)
 }
+
+func TestBreakerSnapshotReportsPerProtocolCircuits(t *testing.T) {
+	now := time.Unix(100, 0)
+	router := newStreamRouter(2, time.Minute)
+	chatPrimary := Target{Provider: fakeProvider{name: "primary"}, Model: "m"}
+	responsesBackup := Target{Provider: fakeProvider{name: "backup"}, Model: "m"}
+	chatKey := streamBreakerKey("chat", chatPrimary)
+	responsesKey := streamBreakerKey("responses", responsesBackup)
+
+	router.breaker.finish(mustAcquireBreaker(t, router.breaker, chatKey, now), breakerFailure, now)
+	router.breaker.finish(mustAcquireBreaker(t, router.breaker, chatKey, now), breakerFailure, now)
+	router.breaker.finish(mustAcquireBreaker(t, router.breaker, responsesKey, now), breakerSuccess, now)
+
+	snapshot := router.BreakerSnapshot()
+	if len(snapshot) != 2 {
+		t.Fatalf("want two circuits, got %+v", snapshot)
+	}
+	open := snapshot[0]
+	if open.Protocol != "chat" || open.Provider != "primary" || !open.Open || open.Failures != 2 || open.Threshold != 2 {
+		t.Fatalf("chat circuit not reported as open: %+v", open)
+	}
+	closed := snapshot[1]
+	if closed.Protocol != "responses" || closed.Provider != "backup" || closed.Open || closed.Failures != 0 {
+		t.Fatalf("responses circuit not reported as closed: %+v", closed)
+	}
+}

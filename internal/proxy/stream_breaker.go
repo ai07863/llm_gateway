@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -89,4 +91,42 @@ func (b *streamBreaker) finish(p breakerPermit, result breakerResult, now time.T
 			state.nextProbe = now.Add(b.cooldown)
 		}
 	}
+}
+
+// BreakerStatus is a point-in-time view of one protocol/provider circuit.
+// Open means the circuit is rejecting new attempts until a probe succeeds.
+type BreakerStatus struct {
+	Protocol  string
+	Provider  string
+	Failures  int
+	Threshold int
+	Open      bool
+	RetryAt   time.Time
+}
+
+// BreakerSnapshot reports every circuit the router has seen so far, ordered by
+// protocol and provider so scraped gauges stay stable between scrapes.
+func (r *StreamRouter) BreakerSnapshot() []BreakerStatus {
+	r.breaker.mu.Lock()
+	defer r.breaker.mu.Unlock()
+
+	out := make([]BreakerStatus, 0, len(r.breaker.states))
+	for key, state := range r.breaker.states {
+		protocol, provider, _ := strings.Cut(key, ":")
+		out = append(out, BreakerStatus{
+			Protocol:  protocol,
+			Provider:  provider,
+			Failures:  state.failures,
+			Threshold: r.breaker.threshold,
+			Open:      state.failures >= r.breaker.threshold,
+			RetryAt:   state.nextProbe,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Protocol != out[j].Protocol {
+			return out[i].Protocol < out[j].Protocol
+		}
+		return out[i].Provider < out[j].Provider
+	})
+	return out
 }

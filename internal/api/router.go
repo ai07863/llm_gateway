@@ -34,7 +34,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 
 	m := metrics.New()
 	streamRouter := proxy.NewStreamRouterWithFirstFrameTimeout(s.StreamFirstFrameTimeout)
-	r.GET("/metrics", AuthMiddleware(s.GatewayToken), m.Handler())
+	r.GET("/metrics", AuthMiddleware(s.GatewayToken), metricsHandler(m, streamRouter))
 
 	v1 := r.Group("/v1", AuthMiddleware(s.GatewayToken))
 
@@ -420,6 +420,26 @@ func NewRouter(s config.Settings) *gin.Engine {
 	)
 
 	return r
+}
+
+// metricsHandler refreshes the circuit gauges from the live router before each
+// scrape so operators can see which protocol/provider pairs are open.
+func metricsHandler(m *metrics.Registry, router *proxy.StreamRouter) gin.HandlerFunc {
+	h := m.Handler()
+	return func(c *gin.Context) {
+		snapshot := router.BreakerSnapshot()
+		states := make([]metrics.BreakerState, 0, len(snapshot))
+		for _, s := range snapshot {
+			states = append(states, metrics.BreakerState{
+				Protocol: s.Protocol,
+				Provider: s.Provider,
+				Open:     s.Open,
+				Failures: s.Failures,
+			})
+		}
+		m.SyncBreakers(states)
+		h(c)
+	}
 }
 
 // recordStreamAttempts reports every upstream call, including ones that failed

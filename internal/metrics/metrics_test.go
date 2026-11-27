@@ -113,3 +113,36 @@ func TestSnapshotEmpty(t *testing.T) {
 		t.Fatal("by_status must be an empty slice, not null")
 	}
 }
+
+func TestSyncBreakersExportsAndRefreshesCircuits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	reg := New()
+	scrape := func() string {
+		r := gin.New()
+		r.GET("/metrics", reg.Handler())
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		return w.Body.String()
+	}
+
+	reg.SyncBreakers([]BreakerState{
+		{Protocol: "chat", Provider: "a", Open: true, Failures: 3},
+		{Protocol: "responses", Provider: "b", Failures: 1},
+	})
+	out := scrape()
+	if !strings.Contains(out, `gateway_stream_breaker_open{protocol="chat",provider="a"} 1`) {
+		t.Fatalf("open circuit gauge missing: %s", out)
+	}
+	if !strings.Contains(out, `gateway_stream_breaker_failures{protocol="responses",provider="b"} 1`) {
+		t.Fatalf("closed circuit gauge missing: %s", out)
+	}
+
+	reg.SyncBreakers([]BreakerState{{Protocol: "chat", Provider: "a", Failures: 0}})
+	out = scrape()
+	if strings.Contains(out, `provider="b"`) {
+		t.Fatalf("stale circuit series survived refresh: %s", out)
+	}
+	if !strings.Contains(out, `gateway_stream_breaker_open{protocol="chat",provider="a"} 0`) {
+		t.Fatalf("recovered circuit should export open=0: %s", out)
+	}
+}

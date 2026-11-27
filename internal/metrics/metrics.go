@@ -26,6 +26,8 @@ type Registry struct {
 	StreamAttempts   *prometheus.CounterVec
 	StreamFirstEvent *prometheus.HistogramVec
 	StreamFirstText  *prometheus.HistogramVec
+	BreakerOpen      *prometheus.GaugeVec
+	BreakerFailures  *prometheus.GaugeVec
 }
 
 func New() *Registry {
@@ -54,8 +56,15 @@ func New() *Registry {
 			Name: "gateway_stream_first_text_seconds", Help: "time until the first non-empty text delta",
 			Buckets: streamBuckets,
 		}, []string{"protocol", "provider"}),
+		BreakerOpen: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_stream_breaker_open", Help: "1 when the protocol/provider circuit is rejecting attempts",
+		}, []string{"protocol", "provider"}),
+		BreakerFailures: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_stream_breaker_failures", Help: "consecutive streaming failures for a protocol/provider circuit",
+		}, []string{"protocol", "provider"}),
 	}
-	reg.MustRegister(m.Requests, m.Latency, m.Tokens, m.StreamAttempts, m.StreamFirstEvent, m.StreamFirstText)
+	reg.MustRegister(m.Requests, m.Latency, m.Tokens, m.StreamAttempts, m.StreamFirstEvent, m.StreamFirstText,
+		m.BreakerOpen, m.BreakerFailures)
 	return m
 }
 
@@ -171,4 +180,29 @@ func percentile(buckets map[float64]uint64, count uint64, p float64) float64 {
 		prevBound, prevCum = bound, cum
 	}
 	return bounds[len(bounds)-1]
+}
+
+// BreakerState is the scrape-time view of one circuit. The gateway refreshes
+// these gauges before serving /metrics so the exported state always reflects
+// the live router instead of a counter that can drift.
+type BreakerState struct {
+	Protocol string
+	Provider string
+	Open     bool
+	Failures int
+}
+
+// SyncBreakers replaces the exported circuit series. Reset keeps providers that
+// disappeared from configuration from lingering in the scrape output.
+func (m *Registry) SyncBreakers(states []BreakerState) {
+	m.BreakerOpen.Reset()
+	m.BreakerFailures.Reset()
+	for _, s := range states {
+		open := 0.0
+		if s.Open {
+			open = 1
+		}
+		m.BreakerOpen.WithLabelValues(s.Protocol, s.Provider).Set(open)
+		m.BreakerFailures.WithLabelValues(s.Protocol, s.Provider).Set(float64(s.Failures))
+	}
 }

@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"llm-gateway/internal/config"
+	"llm-gateway/internal/proxy"
 	"llm-gateway/internal/usage"
 )
 
@@ -335,5 +337,35 @@ func TestChatStreamWritesSSEErrorOnUpstreamFailure(t *testing.T) {
 	r.ServeHTTP(mw, mreq)
 	if !strings.Contains(mw.Body.String(), `gateway_requests_total{provider="up",status="500"} 1`) {
 		t.Fatalf("truncated stream must count as 500: %s", mw.Body.String())
+	}
+}
+
+func TestMetricsExposeStreamBreakerState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldMax, oldBackoff := proxy.MaxAttempts, proxy.RetryBackoff
+	proxy.MaxAttempts, proxy.RetryBackoff = 1, time.Millisecond
+	t.Cleanup(func() { proxy.MaxAttempts, proxy.RetryBackoff = oldMax, oldBackoff })
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	db := "file:" + newRequestID() + "?mode=memory&cache=shared"
+	r := NewRouter(config.Settings{GatewayToken: "tok", DBPath: db, BudgetMonthlyLimit: 100,
+		Providers: []config.ProviderConfig{{Name: "primary", BaseURL: upstream.URL, Model: "a"}}})
+
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"a","messages":[],"stream":true}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		r.ServeHTTP(newCloseNotifierRecorder(), req)
+	}
+
+	out := scrapeMetrics(r)
+	if !strings.Contains(out, `gateway_stream_breaker_open{protocol="chat",provider="primary"} 1`) {
+		t.Fatalf("open circuit not exported: %s", out)
+	}
+	if !strings.Contains(out, `gateway_stream_breaker_failures{protocol="chat",provider="primary"} 3`) {
+		t.Fatalf("breaker failures not exported: %s", out)
 	}
 }
