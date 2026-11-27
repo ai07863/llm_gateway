@@ -96,6 +96,30 @@ func registerChat(
 	})
 }
 
+// cacheable reports whether a chat request can be served from cache without
+// changing the response shape. A cache hit replays one message and no
+// logprobs, so requests that ask for multiple choices or logprobs must reach
+// the upstream even when their prompt matches a cached entry.
+func cacheable(req provider.ChatRequest) bool {
+	if len(req.Tools) > 0 {
+		return false
+	}
+	if len(req.Raw) == 0 {
+		return true
+	}
+	var probe struct {
+		N        int   `json:"n"`
+		Logprobs *bool `json:"logprobs"`
+	}
+	if err := json.Unmarshal(req.Raw, &probe); err != nil {
+		return false
+	}
+	if probe.N > 1 {
+		return false
+	}
+	return probe.Logprobs == nil || !*probe.Logprobs
+}
+
 func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)

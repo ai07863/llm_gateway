@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -76,5 +77,55 @@ func TestExactCacheEvictsOldestWhenFull(t *testing.T) {
 	}
 	if _, ok := c.Get("k3"); !ok {
 		t.Fatal("k3 should be present")
+	}
+}
+
+func rawRequest(raw string) provider.ChatRequest {
+	return provider.ChatRequest{
+		Model:    "m",
+		Messages: []provider.Message{{Role: "user", Content: "hi"}},
+		Raw:      json.RawMessage(raw),
+	}
+}
+
+func TestExactCacheKeyIncludesUnmodeledParams(t *testing.T) {
+	c := NewExact(time.Minute)
+	base := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`)
+	more := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":20}`)
+	format := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"response_format":{"type":"json_object"}}`)
+	stop := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"stop":["END"]}`)
+
+	key := c.Key(base)
+	for name, req := range map[string]provider.ChatRequest{"max_tokens": more, "response_format": format, "stop": stop} {
+		if c.Key(req) == key {
+			t.Fatalf("%s must produce a distinct cache key", name)
+		}
+	}
+}
+
+func TestExactCacheKeyIgnoresStreamAndKeyOrder(t *testing.T) {
+	c := NewExact(time.Minute)
+	plain := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`)
+	stream := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"stream":true}`)
+	reordered := rawRequest(`{"max_tokens":10,"messages":[{"role":"user","content":"hi"}],"model":"m"}`)
+
+	if c.Key(plain) != c.Key(stream) {
+		t.Fatal("stream flag only changes transport and must not split the cache key")
+	}
+	if c.Key(plain) != c.Key(reordered) {
+		t.Fatal("equivalent JSON bodies with different key order must share a cache key")
+	}
+}
+
+func TestParamsKeyIgnoresMessagesButKeepsGenerationSettings(t *testing.T) {
+	a := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.2}`)
+	b := rawRequest(`{"model":"m","messages":[{"role":"user","content":"something else"}],"temperature":0.2}`)
+	warmer := rawRequest(`{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.9}`)
+
+	if ParamsKey(a) != ParamsKey(b) {
+		t.Fatal("ParamsKey must ignore messages; scope adds conversation context separately")
+	}
+	if ParamsKey(a) == ParamsKey(warmer) {
+		t.Fatal("ParamsKey must distinguish generation settings")
 	}
 }

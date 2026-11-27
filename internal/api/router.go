@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -113,7 +116,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	var semantic *cache.Semantic
 	if len(providers) > 0 && s.Providers[0].EmbedModel != "" {
 		if emb, ok := providers[0].(provider.Embedder); ok {
-			semantic = cache.NewSemantic(emb, 0.95, 2000)
+			semantic = cache.NewSemantic(emb, 0.95, 2000, 10*time.Minute)
 		}
 	}
 
@@ -187,7 +190,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 		func(c *gin.Context, req provider.ChatRequest) (provider.ChatResponse, error) {
 			// Tool-calling requests must not be served from cache: a stale answer
 			// could carry tool_calls that no longer match the client's state.
-			useCache := len(req.Tools) == 0
+			useCache := cacheable(req)
 			key := exact.Key(req)
 			if useCache {
 				if cached, ok := exact.Get(key); ok {
@@ -199,7 +202,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			lastUser := lastUserMessage(req.Messages)
 			scope := semanticScope(req)
 			var semanticVec []float64
-			if useCache && semantic != nil {
+			if useCache && semantic != nil && lastUser != "" {
 				if hit, vec, ok := semantic.Lookup(c.Request.Context(), scope, lastUser); ok {
 					m.Requests.WithLabelValues("cache", "hit").Inc()
 					recordCacheHit(req.Model, hit.PromptTokens, hit.CompletionTokens)
@@ -244,7 +247,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			return resp, nil
 		},
 		func(c *gin.Context, req provider.ChatRequest) error {
-			useCache := len(req.Tools) == 0
+			useCache := cacheable(req)
 			key := exact.Key(req)
 			if useCache {
 				if cached, ok := exact.Get(key); ok {
@@ -506,17 +509,28 @@ func lastUserMessage(messages []provider.Message) string {
 	return ""
 }
 
-func systemPrompt(messages []provider.Message) string {
-	var b strings.Builder
-	for _, m := range messages {
-		if m.Role == "system" {
-			b.WriteString(m.Content)
-			b.WriteByte('\x00')
-		}
-	}
-	return b.String()
+// semanticScope isolates answers by model, generation parameters and the
+// conversation that led up to the last user turn. Two chats that end with the
+// same question but carry different history must never share a cached answer.
+func semanticScope(req provider.ChatRequest) string {
+	history := historyWithoutLastUser(req.Messages)
+	b, _ := json.Marshal(history)
+	sum := sha256.Sum256(b)
+	return cache.ParamsKey(req) + "\x00" + hex.EncodeToString(sum[:])
 }
 
-func semanticScope(req provider.ChatRequest) string {
-	return req.Model + "\x00" + systemPrompt(req.Messages)
+// historyWithoutLastUser returns the messages that provide context for the
+// final question: every message except the last user message, which is the
+// semantic query itself. Every other message (earlier turns, system prompts,
+// tool results) stays part of the fingerprint.
+func historyWithoutLastUser(messages []provider.Message) []provider.Message {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			out := make([]provider.Message, 0, len(messages)-1)
+			out = append(out, messages[:i]...)
+			out = append(out, messages[i+1:]...)
+			return out
+		}
+	}
+	return messages
 }
