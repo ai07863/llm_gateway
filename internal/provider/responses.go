@@ -79,7 +79,74 @@ func prepareResponsesBody(raw []byte, model string, stream bool) ([]byte, error)
 	if stream {
 		m["stream"] = json.RawMessage("true")
 	}
+	if in, ok := m["input"]; ok {
+		if fixed, changed := stripEncryptedContentParts(in); changed {
+			m["input"] = fixed
+		}
+	}
 	return json.Marshal(m)
+}
+
+// stripEncryptedContentParts removes content parts of type "encrypted_content"
+// from every input item. OpenAI reasoning and agent items carry opaque
+// encrypted_content blobs that OpenAI-compatible upstreams such as DashScope
+// reject for assistant-role messages ("Invalid content type: encrypted_content"),
+// which aborts the stream before response.completed. Those upstreams cannot use
+// the blobs anyway, so dropping them keeps the readable text and tool history.
+func stripEncryptedContentParts(raw json.RawMessage) (json.RawMessage, bool) {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return raw, false
+	}
+	changed := false
+	for i, item := range items {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(item, &obj); err != nil {
+			continue
+		}
+		contentRaw, ok := obj["content"]
+		if !ok {
+			continue
+		}
+		var parts []json.RawMessage
+		if err := json.Unmarshal(contentRaw, &parts); err != nil {
+			continue
+		}
+		kept := make([]json.RawMessage, 0, len(parts))
+		dropped := false
+		for _, part := range parts {
+			var p struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(part, &p) == nil && p.Type == "encrypted_content" {
+				dropped = true
+				continue
+			}
+			kept = append(kept, part)
+		}
+		if !dropped {
+			continue
+		}
+		newContent, err := json.Marshal(kept)
+		if err != nil {
+			continue
+		}
+		obj["content"] = newContent
+		newItem, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		items[i] = newItem
+		changed = true
+	}
+	if !changed {
+		return raw, false
+	}
+	out, err := json.Marshal(items)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
 
 func (p *openAICompat) Responses(ctx context.Context, req ResponsesRequest) (ResponsesResult, error) {

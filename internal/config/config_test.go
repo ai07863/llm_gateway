@@ -142,6 +142,34 @@ func TestLoadPricingDefaultsTo6h(t *testing.T) {
 	}
 }
 
+func TestLoadStreamFirstFrameTimeout(t *testing.T) {
+	dir := t.TempDir()
+	chdir(t, dir)
+	clearEnv(t, "STREAM_FIRST_FRAME_TIMEOUT", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY")
+
+	t.Setenv("STREAM_FIRST_FRAME_TIMEOUT", "12s")
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if s.StreamFirstFrameTimeout != 12*time.Second {
+		t.Fatalf("want 12s, got %v", s.StreamFirstFrameTimeout)
+	}
+
+	// Unset, malformed and non-positive values must keep the 30s production
+	// default rather than disabling the silent-upstream guard.
+	for _, value := range []string{"", "soon", "0", "-3s"} {
+		t.Setenv("STREAM_FIRST_FRAME_TIMEOUT", value)
+		s, err = Load()
+		if err != nil {
+			t.Fatalf("load with %q: %v", value, err)
+		}
+		if s.StreamFirstFrameTimeout != 30*time.Second {
+			t.Fatalf("value %q must fall back to 30s, got %v", value, s.StreamFirstFrameTimeout)
+		}
+	}
+}
+
 func TestLoadRetentionDays(t *testing.T) {
 	dir := t.TempDir()
 	chdir(t, dir)

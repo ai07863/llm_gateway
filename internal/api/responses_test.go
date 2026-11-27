@@ -150,3 +150,21 @@ func TestRegisterResponsesStreamErrorWritesSinglePayload(t *testing.T) {
 		t.Fatalf("JSON appended after SSE frame: %q", body)
 	}
 }
+
+func TestResponsesStreamForwardsNativeFailureOnce(t *testing.T) {
+	const failure = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"limit\"}}}\n\n"
+	r := newResponsesTestRouter(nil, func(c *gin.Context, _ provider.ResponsesRequest) error {
+		ch := make(chan provider.ResponsesChunk, 2)
+		ch <- provider.ResponsesChunk{Raw: failure}
+		ch <- provider.ResponsesChunk{Done: true, Err: errors.New("limit")}
+		close(ch)
+		_, _, err := writeResponsesSSE(c, ch)
+		return err
+	})
+	w := newCloseNotifierRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"m","stream":true}`))
+	r.ServeHTTP(w, req)
+	if w.Body.String() != failure {
+		t.Fatalf("native error sent more than once: %q", w.Body.String())
+	}
+}

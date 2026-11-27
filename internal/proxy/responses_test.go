@@ -9,13 +9,19 @@ import (
 )
 
 type responseProvider struct {
+	name   string
 	result provider.ResponsesResult
 	err    error
 	calls  int
 	last   provider.ResponsesRequest
 }
 
-func (f *responseProvider) Name() string      { return "fake" }
+func (f *responseProvider) Name() string {
+	if f.name == "" {
+		return "fake"
+	}
+	return f.name
+}
 func (f *responseProvider) ChatModel() string { return "fake-model" }
 func (f *responseProvider) Chat(ctx context.Context, req provider.ChatRequest) (provider.ChatResponse, error) {
 	return provider.ChatResponse{}, errors.New("not implemented")
@@ -93,11 +99,13 @@ func TestResponsesWithFailoverNonRetryableStopsImmediately(t *testing.T) {
 func TestResponsesStreamWithFailoverRetriesBeforeFirstChunk(t *testing.T) {
 	fastRetry(t)
 	old := MaxAttempts
-	MaxAttempts = 1
+	// Streaming retries share one global attempt budget across targets, so a
+	// budget of one can never reach the backup.
+	MaxAttempts = 2
 	t.Cleanup(func() { MaxAttempts = old })
 
-	bad := &responseProvider{err: provider.NewStatusError("bad", 503, "unavailable")}
-	good := &responseProvider{}
+	bad := &responseProvider{name: "stream-primary", err: provider.NewStatusError("bad", 503, "unavailable")}
+	good := &responseProvider{name: "stream-backup"}
 	targets := []Target{{Provider: bad, Model: "primary-m"}, {Provider: good, Model: "backup-m"}}
 
 	ch, used, err := ResponsesStreamWithFailover(context.Background(), targets, provider.ResponsesRequest{Model: "primary-m", Stream: true})

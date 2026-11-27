@@ -49,7 +49,8 @@ func TestMetricsEndpointExposesLatencyHistogram(t *testing.T) {
 
 func TestSnapshotCountsAndErrorRate(t *testing.T) {
 	reg := New()
-	reg.Requests.WithLabelValues("p1", "200").Add(8)
+	reg.Requests.WithLabelValues("p1", "200").Add(6)
+	reg.Requests.WithLabelValues("cache", "hit").Add(2)
 	reg.Requests.WithLabelValues("p1", "429").Add(2)
 
 	s := reg.Snapshot()
@@ -59,7 +60,7 @@ func TestSnapshotCountsAndErrorRate(t *testing.T) {
 	if math.Abs(s.ErrorRate-0.2) > 1e-9 {
 		t.Fatalf("error rate: %v", s.ErrorRate)
 	}
-	if len(s.ByStatus) != 2 {
+	if len(s.ByStatus) != 3 {
 		t.Fatalf("by_status: %+v", s.ByStatus)
 	}
 }

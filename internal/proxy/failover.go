@@ -47,31 +47,11 @@ func ChatWithFailover(ctx context.Context, targets []Target, req provider.ChatRe
 }
 
 func StreamWithFailover(ctx context.Context, targets []Target, req provider.ChatRequest) (<-chan provider.StreamChunk, provider.Provider, error) {
-	if len(targets) == 0 {
-		return nil, nil, errors.New("no providers available")
+	result, err := defaultStreamRouter.ChatStream(ctx, targets, req)
+	if err != nil {
+		return nil, nil, err
 	}
-	var lastErr error
-	for _, tgt := range targets {
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
-		attemptReq := req
-		attemptReq.Model = tgt.Model
-		ch, err := doWithRetry(ctx, func() (<-chan provider.StreamChunk, error) {
-			return tgt.Provider.ChatStream(ctx, attemptReq)
-		})
-		if err == nil {
-			return ch, tgt.Provider, nil
-		}
-		lastErr = err
-		if errors.Is(err, provider.ErrUnsupported) {
-			continue
-		}
-		if !provider.IsRetryable(err) {
-			return nil, nil, err
-		}
-	}
-	return nil, nil, lastErr
+	return result.Chunks, result.Target.Provider, nil
 }
 
 func doWithRetry[T any](ctx context.Context, fn func() (T, error)) (T, error) {

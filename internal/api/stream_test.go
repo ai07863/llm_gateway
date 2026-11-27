@@ -86,6 +86,57 @@ func TestChatStreamServesExactCacheHit(t *testing.T) {
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("upstream should be hit once (seed only), got %d", got)
 	}
+	out := scrapeMetrics(r)
+	for _, want := range []string{
+		`gateway_stream_first_event_seconds_count{protocol="chat",provider="cache"} 1`,
+		`gateway_stream_first_text_seconds_count{protocol="chat",provider="cache"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing cached stream metric %q", want)
+		}
+	}
+	if strings.Contains(out, "gateway_stream_attempts_total{") {
+		t.Fatal("a cache hit counted as an upstream streaming attempt")
+	}
+}
+
+func TestChatStreamRecordsBackupModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer primary.Close()
+	backup := httptest.NewServer(sseHandler([]string{"ok"}, "", true))
+	defer backup.Close()
+	db := "file:" + newRequestID() + "?mode=memory&cache=shared"
+	r := NewRouter(config.Settings{GatewayToken: "tok", DBPath: db, BudgetMonthlyLimit: 100,
+		Providers: []config.ProviderConfig{
+			{Name: "primary", BaseURL: primary.URL, Model: "a"},
+			{Name: "backup", BaseURL: backup.URL, Model: "b"},
+		}})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"a","messages":[],"stream":true}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	w := newCloseNotifierRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ok") {
+		t.Fatalf("got %d %q", w.Code, w.Body.String())
+	}
+	repo, err := usage.NewSQLite(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	records, err := repo.List(context.Background(), 10)
+	if err != nil || len(records) != 1 || records[0].Provider != "backup" || records[0].Model != "b" {
+		t.Fatalf("usage must name the served target: records=%+v, err=%v", records, err)
+	}
+	out := scrapeMetrics(r)
+	for _, name := range []string{"primary", "backup"} {
+		if !strings.Contains(out, fmt.Sprintf(`gateway_stream_attempts_total{protocol="chat",provider=%q} 1`, name)) {
+			t.Errorf("missing attempt counter for %s", name)
+		}
+	}
 }
 
 func TestChatStreamBudgetRejectReturns429(t *testing.T) {
@@ -262,5 +313,27 @@ func TestChatStreamWritesSSEErrorOnUpstreamFailure(t *testing.T) {
 	}
 	if !strings.Contains(out, "data: [DONE]") {
 		t.Fatalf("want SSE done marker after error, body=%q", out)
+	}
+
+	// A truncated stream must not be billed or counted as a successful request.
+	repo, err := usage.NewSQLite(db)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	defer repo.Close()
+	recs, err := repo.List(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("list usage: %v", err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("truncated stream must not record usage, got %+v", recs)
+	}
+
+	mreq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	mreq.Header.Set("Authorization", "Bearer tok")
+	mw := httptest.NewRecorder()
+	r.ServeHTTP(mw, mreq)
+	if !strings.Contains(mw.Body.String(), `gateway_requests_total{provider="up",status="500"} 1`) {
+		t.Fatalf("truncated stream must count as 500: %s", mw.Body.String())
 	}
 }

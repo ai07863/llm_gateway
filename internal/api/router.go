@@ -33,6 +33,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	})
 
 	m := metrics.New()
+	streamRouter := proxy.NewStreamRouterWithFirstFrameTimeout(s.StreamFirstFrameTimeout)
 	r.GET("/metrics", AuthMiddleware(s.GatewayToken), m.Handler())
 
 	v1 := r.Group("/v1", AuthMiddleware(s.GatewayToken))
@@ -249,6 +250,10 @@ func NewRouter(s config.Settings) *gin.Engine {
 				if cached, ok := exact.Get(key); ok {
 					m.Requests.WithLabelValues("cache", "hit").Inc()
 					recordCacheHit(req.Model, cached.PromptTokens, cached.CompletionTokens)
+					// A cache hit has no upstream attempt; record zero latency so
+					// dashboards do not need a separate provider label for it.
+					m.StreamFirstEvent.WithLabelValues("chat", "cache").Observe(0)
+					m.StreamFirstText.WithLabelValues("chat", "cache").Observe(0)
 					writeSSEChunk(c, cached.Content)
 					return nil
 				}
@@ -270,16 +275,21 @@ func NewRouter(s config.Settings) *gin.Engine {
 				return errors.New("no provider configured")
 			}
 			start := time.Now()
-			ch, used, err := proxy.StreamWithFailover(c.Request.Context(), targetsForModel(req.Model), req)
+			result, err := streamRouter.ChatStream(c.Request.Context(), targetsForModel(req.Model), req)
+			recordStreamAttempts(m, "chat", result.Attempts)
 			if err != nil {
 				m.Requests.WithLabelValues("unknown", "502").Inc()
 				return err
 			}
+			used := result.Target.Provider
+			providerName := used.Name()
+			ch := result.Chunks
 			c.Header("Content-Type", "text/event-stream")
 			c.Header("Cache-Control", "no-cache")
 			var prompt, completion int
 			var streamErr error
 			var content strings.Builder
+			var firstEvent, firstText bool
 			c.Stream(func(w io.Writer) bool {
 				chunk, ok := <-ch
 				if !ok {
@@ -297,6 +307,14 @@ func NewRouter(s config.Settings) *gin.Engine {
 					fmt.Fprint(w, "data: [DONE]\n\n")
 					return false
 				}
+				if !firstEvent && (chunk.Raw != "" || chunk.Content != "") {
+					firstEvent = true
+					m.StreamFirstEvent.WithLabelValues("chat", providerName).Observe(time.Since(start).Seconds())
+				}
+				if !firstText && chunk.Content != "" {
+					firstText = true
+					m.StreamFirstText.WithLabelValues("chat", providerName).Observe(time.Since(start).Seconds())
+				}
 				content.WriteString(chunk.Content)
 				if chunk.Raw != "" {
 					fmt.Fprintf(w, "data: %s\n\n", chunk.Raw)
@@ -310,18 +328,18 @@ func NewRouter(s config.Settings) *gin.Engine {
 			// partial content or log a spurious zero-token record.
 			switch {
 			case streamErr != nil:
-				m.Requests.WithLabelValues(used.Name(), "500").Inc()
+				m.Requests.WithLabelValues(providerName, "500").Inc()
 			case c.Request.Context().Err() != nil:
-				m.Requests.WithLabelValues(used.Name(), "canceled").Inc()
+				m.Requests.WithLabelValues(providerName, "canceled").Inc()
 			default:
 				if useCache {
 					exact.Set(key, cache.CachedResult{Content: content.String(), PromptTokens: prompt, CompletionTokens: completion})
 				}
-				recordUsage(req.Model, used.Name(), prompt, completion)
-				m.Latency.WithLabelValues(used.Name()).Observe(time.Since(start).Seconds())
-				m.Requests.WithLabelValues(used.Name(), "200").Inc()
-				m.Tokens.WithLabelValues(used.Name(), "prompt").Add(float64(prompt))
-				m.Tokens.WithLabelValues(used.Name(), "completion").Add(float64(completion))
+				recordUsage(result.Target.Model, providerName, prompt, completion)
+				m.Latency.WithLabelValues(providerName).Observe(time.Since(start).Seconds())
+				m.Requests.WithLabelValues(providerName, "200").Inc()
+				m.Tokens.WithLabelValues(providerName, "prompt").Add(float64(prompt))
+				m.Tokens.WithLabelValues(providerName, "completion").Add(float64(completion))
 			}
 			return nil
 		},
@@ -369,20 +387,29 @@ func NewRouter(s config.Settings) *gin.Engine {
 				return errors.New("no provider configured")
 			}
 			start := time.Now()
-			ch, used, err := proxy.ResponsesStreamWithFailover(c.Request.Context(), targetsForModel(req.Model), req)
+			result, err := streamRouter.ResponsesStream(c.Request.Context(), targetsForModel(req.Model), req)
+			recordStreamAttempts(m, "responses", result.Attempts)
 			if err != nil {
 				m.Requests.WithLabelValues("unknown", "502").Inc()
 				return err
 			}
-			name := used.Provider.Name()
-			prompt, completion, streamErr := writeResponsesSSE(c, ch)
+			name := result.Target.Provider.Name()
+			prompt, completion, streamErr := writeResponsesSSEWithObserver(c, result.Chunks, func(firstEvent, firstText bool) {
+				elapsed := time.Since(start).Seconds()
+				if firstEvent {
+					m.StreamFirstEvent.WithLabelValues("responses", name).Observe(elapsed)
+				}
+				if firstText {
+					m.StreamFirstText.WithLabelValues("responses", name).Observe(elapsed)
+				}
+			})
 			switch {
 			case streamErr != nil:
 				m.Requests.WithLabelValues(name, "500").Inc()
 			case c.Request.Context().Err() != nil:
 				m.Requests.WithLabelValues(name, "canceled").Inc()
 			default:
-				recordUsage(used.Model, name, prompt, completion)
+				recordUsage(result.Target.Model, name, prompt, completion)
 				m.Latency.WithLabelValues(name).Observe(time.Since(start).Seconds())
 				m.Requests.WithLabelValues(name, "200").Inc()
 				m.Tokens.WithLabelValues(name, "prompt").Add(float64(prompt))
@@ -393,6 +420,14 @@ func NewRouter(s config.Settings) *gin.Engine {
 	)
 
 	return r
+}
+
+// recordStreamAttempts reports every upstream call, including ones that failed
+// before any frame was committed, so failover cost is visible in metrics.
+func recordStreamAttempts(m *metrics.Registry, protocol string, attempts []proxy.StreamAttempt) {
+	for _, attempt := range attempts {
+		m.StreamAttempts.WithLabelValues(protocol, attempt.Provider).Inc()
+	}
 }
 
 // providerHealth reports mounted backends by name. It never includes endpoints,

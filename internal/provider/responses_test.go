@@ -55,6 +55,47 @@ func TestOpenAICompatResponsesRewritesModelAndParsesUsage(t *testing.T) {
 	}
 }
 
+func TestOpenAICompatResponsesStripsEncryptedContentParts(t *testing.T) {
+	var got map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"m2","output":[],"usage":{}}`)
+	}))
+	defer srv.Close()
+
+	raw := `{"model":"m1","input":[` +
+		`{"type":"message","role":"assistant","content":[{"type":"input_text","text":"done"},{"type":"encrypted_content","encrypted_content":"blob"}]},` +
+		`{"type":"reasoning","id":"rs_1","content":[],"encrypted_content":"keep-top-level"}` +
+		`]}`
+	p := NewOpenAICompat(config.ProviderConfig{Name: "fake", BaseURL: srv.URL, APIKey: "k", Model: "m1"}).(responsesCaller)
+	if _, err := p.Responses(context.Background(), ResponsesRequest{Model: "m2", Raw: []byte(raw)}); err != nil {
+		t.Fatalf("responses error: %v", err)
+	}
+
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(got["input"], &items); err != nil {
+		t.Fatalf("decode input: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("want 2 items, got %d", len(items))
+	}
+	var content []struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(items[0]["content"], &content); err != nil {
+		t.Fatalf("decode content: %v", err)
+	}
+	if len(content) != 1 || content[0].Type != "input_text" {
+		t.Fatalf("encrypted_content part must be stripped, got %s", items[0]["content"])
+	}
+	if string(items[1]["encrypted_content"]) != `"keep-top-level"` {
+		t.Fatalf("top-level reasoning encrypted_content must survive, got %s", items[1]["encrypted_content"])
+	}
+}
+
 func TestOpenAICompatResponses4xxExposesBodyAndIsNotRetryable(t *testing.T) {
 	const errBody = `{"error":{"message":"bad input"}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

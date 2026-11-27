@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"llm-gateway/internal/config"
+	"llm-gateway/internal/usage"
 )
 
 func TestChatSuccessRecordsMetrics(t *testing.T) {
@@ -55,5 +58,69 @@ func TestChatSuccessRecordsMetrics(t *testing.T) {
 	}
 	if !strings.Contains(out, "gateway_request_duration_seconds") || !strings.Contains(out, `provider="up"`) {
 		t.Fatalf("latency histogram not observed for provider: %s", out)
+	}
+}
+
+func scrapeMetrics(r http.Handler) string {
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w.Body.String()
+}
+
+func TestStreamMetricsDistinguishEventsAndTextOnFailedStreams(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, path, body, metadata, text string
+	}{
+		{"chat", "/v1/chat/completions", `{"model":"m","messages":[],"stream":true}`,
+			`data: {"choices":[{"delta":{"role":"assistant"}}]}`, `data: {"choices":[{"delta":{"content":"hi"}}]}`},
+		{"responses", "/v1/responses", `{"model":"m","input":"hi","stream":true}`,
+			`data: {"type":"response.created"}`, `data: {"type":"response.output_text.delta","delta":"hi"}`},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			var calls int
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, "%s\n\n", tc.metadata)
+				calls++
+				if calls == 2 {
+					fmt.Fprintf(w, "%s\n\n%s\n\n", tc.text, tc.text)
+				}
+				// EOF before the terminal event on both requests.
+			}))
+			defer up.Close()
+			db := "file:" + newRequestID() + "?mode=memory&cache=shared"
+			r := NewRouter(config.Settings{GatewayToken: "tok", DBPath: db, BudgetMonthlyLimit: 100,
+				Providers: []config.ProviderConfig{{Name: "up", BaseURL: up.URL, Model: "m"}}})
+			for i := 0; i < 2; i++ {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer tok")
+				w := newCloseNotifierRecorder()
+				r.ServeHTTP(w, req)
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tc.metadata) || !strings.Contains(w.Body.String(), `"error"`) {
+					t.Fatalf("expected metadata and an SSE error, got %d %q", w.Code, w.Body.String())
+				}
+			}
+			labels := fmt.Sprintf(`{protocol=%q,provider="up"}`, tc.protocol)
+			out := scrapeMetrics(r)
+			for _, want := range []string{
+				"gateway_stream_attempts_total" + labels + " 2\n",
+				"gateway_stream_first_event_seconds_count" + labels + " 2\n",
+				"gateway_stream_first_text_seconds_count" + labels + " 1\n",
+				`gateway_requests_total{provider="up",status="500"} 2`,
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing metric %q", want)
+				}
+			}
+			repo, err := usage.NewSQLite(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repo.Close()
+			if records, err := repo.List(context.Background(), 10); err != nil || len(records) != 0 {
+				t.Fatalf("partial streams recorded usage: records=%+v err=%v", records, err)
+			}
+		})
 	}
 }

@@ -86,6 +86,11 @@ type Settings struct {
 	BudgetSoftRatio        float64
 	PricingURL             string
 	PricingRefreshInterval time.Duration
+	// StreamFirstFrameTimeout bounds the time from issuing an upstream stream
+	// request through receiving its first usable frame (including dialing and
+	// response headers) before failover; an established stream has no total-time
+	// limit.
+	StreamFirstFrameTimeout time.Duration
 	// RetentionDays > 0 prunes usage rows older than this; 0 keeps everything.
 	RetentionDays int
 	Providers     []ProviderConfig
@@ -94,14 +99,15 @@ type Settings struct {
 func Load() (Settings, error) {
 	_ = godotenv.Load()
 	s := Settings{
-		GatewayToken:           os.Getenv("GATEWAY_TOKEN"),
-		ListenAddr:             getenv("LISTEN_ADDR", ":8080"),
-		DBPath:                 getenv("DB_PATH", "gateway.db"),
-		BudgetMonthlyLimit:     getfloat("BUDGET_MONTHLY_LIMIT", 20),
-		BudgetSoftRatio:        getfloat("BUDGET_SOFT_RATIO", 0.8),
-		PricingURL:             os.Getenv("PRICING_URL"),
-		PricingRefreshInterval: getduration("PRICING_REFRESH_INTERVAL", 6*time.Hour),
-		RetentionDays:          getint("RETENTION_DAYS", 0),
+		GatewayToken:            os.Getenv("GATEWAY_TOKEN"),
+		ListenAddr:              getenv("LISTEN_ADDR", ":8080"),
+		DBPath:                  getenv("DB_PATH", "gateway.db"),
+		BudgetMonthlyLimit:      getfloat("BUDGET_MONTHLY_LIMIT", 20),
+		BudgetSoftRatio:         getfloat("BUDGET_SOFT_RATIO", 0.8),
+		PricingURL:              os.Getenv("PRICING_URL"),
+		PricingRefreshInterval:  getduration("PRICING_REFRESH_INTERVAL", 6*time.Hour),
+		StreamFirstFrameTimeout: getduration("STREAM_FIRST_FRAME_TIMEOUT", 30*time.Second),
+		RetentionDays:           getint("RETENTION_DAYS", 0),
 	}
 	if key := os.Getenv("DEEPSEEK_API_KEY"); key != "" {
 		model := getenv("DEEPSEEK_MODEL", "deepseek-chat")

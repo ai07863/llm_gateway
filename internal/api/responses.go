@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -105,29 +106,96 @@ func writeResponsesError(c *gin.Context, err error) {
 	c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": err.Error()}})
 }
 
+type responsesFrameInfo struct {
+	event bool
+	text  bool
+	err   bool
+}
+
+// inspectResponsesFrame asks whether a forwarded frame contains data, text, or
+// a native terminal error. Providers flush one SSE frame per chunk.
+func inspectResponsesFrame(raw string) responsesFrameInfo {
+	var info responsesFrameInfo
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		info.event = true
+		var ev struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+		}
+		if json.Unmarshal([]byte(payload), &ev) != nil {
+			continue
+		}
+		if ev.Type == "response.output_text.delta" && ev.Delta != "" {
+			info.text = true
+		}
+		if ev.Type == "response.failed" || ev.Type == "error" {
+			info.err = true
+		}
+	}
+	return info
+}
+
 // writeResponsesSSE forwards frames verbatim. Responses streams are terminated
 // by response.completed, so no [DONE] sentinel is appended.
 func writeResponsesSSE(c *gin.Context, ch <-chan provider.ResponsesChunk) (int, int, error) {
+	return writeResponsesSSEWithObserver(c, ch, nil)
+}
+
+func writeResponsesSSEWithObserver(c *gin.Context, ch <-chan provider.ResponsesChunk, observe func(firstEvent, firstText bool)) (int, int, error) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("X-Accel-Buffering", "no")
 	var prompt, completion int
 	var streamErr error
+	var firstEvent, firstText, nativeErr bool
 	c.Stream(func(w io.Writer) bool {
 		chunk, ok := <-ch
 		if !ok {
 			return false
 		}
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-			fmt.Fprintf(w, "event: error\ndata: %s\n\n", mustJSON(responsesSSEError{Type: "error", Message: chunk.Err.Error()}))
-			return false
-		}
 		if chunk.Raw != "" {
 			fmt.Fprint(w, chunk.Raw)
+			info := inspectResponsesFrame(chunk.Raw)
+			if info.err {
+				nativeErr = true
+			}
+			if observe != nil && info.event {
+				event := !firstEvent
+				text := !firstText && info.text
+				if event {
+					firstEvent = true
+				}
+				if text {
+					firstText = true
+				}
+				if event || text {
+					observe(event, text)
+				}
+			}
 		}
 		if chunk.Done {
 			prompt, completion = chunk.PromptTokens, chunk.CompletionTokens
+			if chunk.Err != nil {
+				streamErr = chunk.Err
+				if !nativeErr {
+					fmt.Fprintf(w, "event: error\ndata: %s\n\n", mustJSON(responsesSSEError{Type: "error", Message: chunk.Err.Error()}))
+				}
+			}
+			return false
+		}
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+			if !nativeErr {
+				fmt.Fprintf(w, "event: error\ndata: %s\n\n", mustJSON(responsesSSEError{Type: "error", Message: chunk.Err.Error()}))
+			}
 			return false
 		}
 		return true

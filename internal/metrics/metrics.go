@@ -13,12 +13,19 @@ import (
 
 var latencyBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120}
 
+// Time-to-first-byte deserves finer buckets than end-to-end latency because a
+// healthy stream should start well below one second.
+var streamBuckets = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60}
+
 type Registry struct {
-	reg       *prometheus.Registry
-	startedAt time.Time
-	Requests  *prometheus.CounterVec
-	Latency   *prometheus.HistogramVec
-	Tokens    *prometheus.CounterVec
+	reg              *prometheus.Registry
+	startedAt        time.Time
+	Requests         *prometheus.CounterVec
+	Latency          *prometheus.HistogramVec
+	Tokens           *prometheus.CounterVec
+	StreamAttempts   *prometheus.CounterVec
+	StreamFirstEvent *prometheus.HistogramVec
+	StreamFirstText  *prometheus.HistogramVec
 }
 
 func New() *Registry {
@@ -36,8 +43,19 @@ func New() *Registry {
 		Tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_tokens_total", Help: "tokens used",
 		}, []string{"provider", "kind"}),
+		StreamAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_stream_attempts_total", Help: "upstream streaming attempts",
+		}, []string{"protocol", "provider"}),
+		StreamFirstEvent: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "gateway_stream_first_event_seconds", Help: "time until the first forwarded stream event",
+			Buckets: streamBuckets,
+		}, []string{"protocol", "provider"}),
+		StreamFirstText: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "gateway_stream_first_text_seconds", Help: "time until the first non-empty text delta",
+			Buckets: streamBuckets,
+		}, []string{"protocol", "provider"}),
 	}
-	reg.MustRegister(m.Requests, m.Latency, m.Tokens)
+	reg.MustRegister(m.Requests, m.Latency, m.Tokens, m.StreamAttempts, m.StreamFirstEvent, m.StreamFirstText)
 	return m
 }
 
@@ -93,12 +111,15 @@ func (m *Registry) Snapshot() Snapshot {
 				}
 				count := int(metric.GetCounter().GetValue())
 				out.RequestsTotal += count
-				if !strings.HasPrefix(labels["status"], "2") {
+				status := labels["status"]
+				// Cache hits are successful requests even though their status
+				// label is not numeric.
+				if !strings.HasPrefix(status, "2") && status != "hit" {
 					errCount += count
 				}
 				out.ByStatus = append(out.ByStatus, StatusCount{
 					Provider: labels["provider"],
-					Status:   labels["status"],
+					Status:   status,
 					Count:    count,
 				})
 			}

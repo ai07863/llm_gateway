@@ -18,11 +18,12 @@
 - **OpenAI 兼容 API**：`POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`GET /v1/models`。
 - **Responses API 透传**：`POST /v1/responses` 支持非流式与 SSE 流式、工具调用和上游 4xx 原样透传；可直接作为 Codex 0.166 的 `wire_api = "responses"` 后端。
 - **多 provider 转发 + 故障转移**：主 provider 遇到**可重试错误**（网络 / 超时 / 5xx / 429）时，先在**同一 provider** 上做指数退避重试（默认 3 次），仍失败才切换到备用 provider；备用 provider 使用**其自身配置的模型**；**不可重试错误**（其它 4xx）直接返回，不切换；全部失败返回 `502`。
+- **流式故障转移与首帧保护**：SSE 请求只有在**首帧提交前**才会切换 provider，首帧一旦转发就不再重放，避免客户端收到重复内容。从发起上游请求到收到首个可用 SSE 帧（含建立连接、等待响应头和首帧）超过 `STREAM_FIRST_FRAME_TIMEOUT`（默认 `30s`）会取消该上游并切到备用，上游直接空终态结束也会切换；首帧之后的长流不设总时长限制。所有流式尝试共享一个全局尝试预算，并按**协议 + provider** 隔离熔断：连续失败后冷却，冷却结束只放一个探针请求。
 - **成本 / Token 落库**：每次调用写入 SQLite，可通过 `/v1/admin/usage` 查询历史用量与当月成本。
 - **预算护栏**：当月花费接近上限时**降级**到便宜模型，超上限时**拒绝**（`429`）；降级只在存在**更便宜的、已配置的模型**时发生，否则保持原模型不变。
 - **降本缓存**：精确缓存（request hash）+ 语义缓存（embedding 余弦相似度）；命中会写入用量记录（`cache_hit=true`）并按**原模型价格**计算 `saved_cost`，`/v1/admin/usage` 返回 `month_saved`。
 - **分时计价与价格热更新**：价格表支持高峰/空闲两档价（按请求时刻、北京时间判定），并可从 `PRICING_URL` 指向的 JSON 启动时 + 定时热更新，无需重编译；不配置则用内置默认价。
-- **可观测**：Prometheus `/metrics` + 极简用量看板页 `/`。
+- **可观测**：Prometheus `/metrics` + 极简用量看板页 `/`；流式请求的指标与用量按**实际服务的 provider / model** 归属，精确缓存命中记为 0 首帧耗时且不计上游尝试。
 - **固定 token 鉴权**：防止网关裸奔，`Authorization: Bearer <GATEWAY_TOKEN>`。
 
 ## 架构
@@ -151,6 +152,8 @@ go run ./cmd/server
 
 配置全部来自环境变量（`GATEWAY_TOKEN`、`DB_PATH`、`*_API_KEY` 等）。启动时若当前工作目录存在 `.env`，会被自动加载；不存在则直接从 shell 环境读取。当前**不**支持 YAML 配置文件（`configs/config.yaml` 尚未实现）。
 
+流式首帧超时：`STREAM_FIRST_FRAME_TIMEOUT`（默认 `30s`）。它约束从发起请求到收到首个可用 SSE 帧的整段等待（含建立连接、等待响应头和首帧），首帧到达后不再限制流的时长；设为非法值、`0` 或负数时回退到默认值。
+
 数据保留：`RETENTION_DAYS`（默认 `0` = 永久保留）。设为正数时，网关启动时及之后每天清理早于该天数的用量记录，避免 SQLite 无限增长。文件库自动启用 WAL + `busy_timeout=5000`，看板读取不会阻塞写入（`:memory:` 测试库仍用单连接）。
 
 ## API 示例
@@ -236,6 +239,27 @@ scrape_configs:
 - `gateway_requests_total{provider,status}`：按 provider / 状态码的请求计数。
 - `gateway_request_duration_seconds{provider}`：调用延迟直方图（分桶 0.05s–120s）。
 - `gateway_tokens_total{provider,kind}`：按 provider 累计的 prompt / completion token。
+- `gateway_stream_attempts_total{protocol,provider}`：流式上游尝试次数，包含首帧前失败的尝试，用于观察故障转移的真实开销。
+- `gateway_stream_first_event_seconds{protocol,provider}`：从请求开始到首个 SSE 事件转发的耗时。
+- `gateway_stream_first_text_seconds{protocol,provider}`：从请求开始到首个非空文本增量的耗时（Chat 看 `content`，Responses 看 `response.output_text.delta`）。
+
+## 故障注入基准
+
+`tests/stream_benchmark_test.go` 用两个本地假上游（主 + 备用）复现五类流式故障，统计每个请求实际打到上游的次数、客户端完成率和首帧后截断数：
+
+```powershell
+go test ./tests -run '^$' -bench '^BenchmarkResponsesStream$' -benchtime=20x -count=1
+```
+
+| 场景 | 上游尝试/请求 | 完成率 | 首帧后截断 |
+| --- | ---: | ---: | ---: |
+| healthy | 1.0 | 100% | 0 |
+| sustained_503 | 1.2 | 100% | 0 |
+| empty_eof | 1.2 | 100% | 0 |
+| silent_stall | 1.2 | 100% | 0 |
+| partial_eof | 1.0 | 80% | 4/20 |
+
+`sustained_503`、`empty_eof`、`silent_stall` 都发生在首帧提交前，网关会切到备用上游并完整返回；连续失败触发熔断后，后续请求直接走备用，所以平均尝试次数从 2 降到约 1.2。`partial_eof` 在首个文本增量之后断开，重放会产生重复输出，因此网关保留已转发内容并以错误结束，这 20% 的失败是协议约束下的预期结果。`silent_stall` 子基准把首帧超时缩到 80ms 以缩短测试时间，生产默认仍是 30s。
 
 ## 接入自己的项目
 
