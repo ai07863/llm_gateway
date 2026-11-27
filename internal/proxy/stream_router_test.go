@@ -524,3 +524,53 @@ func TestResponsesUnexpectedEOFAfterFirstFrameProducesErrorAndBreakerFailure(t *
 		t.Fatalf("responses mid-stream EOF must count as a breaker failure, got %d", got)
 	}
 }
+
+// A non-retryable client error must be returned as-is without consuming the
+// circuit breaker, and without being retried against another provider.
+func TestChatClientErrorDoesNotTripBreaker(t *testing.T) {
+	fastRetry(t)
+	router := newStreamRouter(1, time.Minute)
+	primary := chatStreamFixture{fakeProvider{name: "chat-400"}, func(context.Context) (<-chan provider.StreamChunk, error) {
+		return nil, provider.NewStatusError("chat-400", 400, "bad request")
+	}}
+	tgt := Target{Provider: primary, Model: "m"}
+
+	result, err := router.ChatStream(context.Background(), []Target{tgt}, provider.ChatRequest{})
+	var pe *provider.Error
+	if !errors.As(err, &pe) || pe.StatusCode != 400 {
+		t.Fatalf("want 400 provider error, got %v", err)
+	}
+	if len(result.Attempts) != 1 {
+		t.Fatalf("client errors must not be retried: %+v", result.Attempts)
+	}
+	if got := breakerFailuresFor(router, "chat", tgt); got != 0 {
+		t.Fatalf("client error must not count as a breaker failure, got %d", got)
+	}
+	if _, ok := router.breaker.acquire(streamBreakerKey("chat", tgt), time.Now()); !ok {
+		t.Fatal("client error must not open the circuit")
+	}
+}
+
+func TestResponsesClientErrorDoesNotTripBreaker(t *testing.T) {
+	fastRetry(t)
+	router := newStreamRouter(1, time.Minute)
+	primary := responsesStreamFixture{fakeProvider{name: "responses-400"}, func(context.Context) (<-chan provider.ResponsesChunk, error) {
+		return nil, provider.NewStatusError("responses-400", 400, "bad request")
+	}}
+	tgt := Target{Provider: primary, Model: "m"}
+
+	result, err := router.ResponsesStream(context.Background(), []Target{tgt}, provider.ResponsesRequest{Stream: true})
+	var pe *provider.Error
+	if !errors.As(err, &pe) || pe.StatusCode != 400 {
+		t.Fatalf("want 400 provider error, got %v", err)
+	}
+	if len(result.Attempts) != 1 {
+		t.Fatalf("client errors must not be retried: %+v", result.Attempts)
+	}
+	if got := breakerFailuresFor(router, "responses", tgt); got != 0 {
+		t.Fatalf("client error must not count as a breaker failure, got %d", got)
+	}
+	if _, ok := router.breaker.acquire(streamBreakerKey("responses", tgt), time.Now()); !ok {
+		t.Fatal("client error must not open the circuit")
+	}
+}

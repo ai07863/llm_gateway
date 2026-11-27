@@ -122,12 +122,13 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 					r.breaker.finish(permit, breakerNeutral, time.Now())
 					continue
 				}
+				if !provider.IsRetryable(err) {
+					r.breaker.finish(permit, breakerNeutral, time.Now())
+					return result, err
+				}
 				failures[key]++
 				r.breaker.finish(permit, breakerFailure, time.Now())
 				lastErr = err
-				if !provider.IsRetryable(err) {
-					return result, err
-				}
 				continue
 			}
 
@@ -206,12 +207,13 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 					r.breaker.finish(permit, breakerNeutral, time.Now())
 					continue
 				}
+				if !provider.IsRetryable(err) {
+					r.breaker.finish(permit, breakerNeutral, time.Now())
+					return result, err
+				}
 				failures[key]++
 				r.breaker.finish(permit, breakerFailure, time.Now())
 				lastErr = err
-				if !provider.IsRetryable(err) {
-					return result, err
-				}
 				continue
 			}
 
