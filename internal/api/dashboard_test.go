@@ -158,3 +158,17 @@ func TestDashboardHasNoExternalAssets(t *testing.T) {
 		t.Fatal("dashboard should load the vendored chart.js")
 	}
 }
+
+func TestDashboardShowsStreamBreakers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	registerDashboard(r)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	body := w.Body.String()
+	for _, want := range []string{`id="breakers"`, "/v1/admin/breakers", "resetBreaker"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard should expose circuit state and reset (%q missing)", want)
+		}
+	}
+}

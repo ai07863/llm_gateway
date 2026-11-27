@@ -245,6 +245,24 @@ scrape_configs:
 - `gateway_stream_breaker_open{protocol,provider}`：`1` 表示该协议/provider 的流式熔断器正在拒绝新尝试，`0` 表示闭合。
 - `gateway_stream_breaker_failures{protocol,provider}`：连续流式失败数，达到阈值后熔断器打开，成功探针后归零。
 
+熔断器的状态除了指标，还可以通过运维接口直接查看和复位：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/admin/breakers` | 查看每个协议/provider 的熔断状态：失败数、阈值、是否打开、是否正在探测、下次探测时间与剩余秒数 |
+| POST | `/v1/admin/breakers/reset` | 手动复位熔断器，body 可传 `{"protocol":"chat","provider":"primary"}` 过滤 |
+
+```bash
+curl http://localhost:8080/v1/admin/breakers -H "Authorization: Bearer change-me"
+
+# 上游修复并确认可用后，只复位 chat/primary
+curl -X POST http://localhost:8080/v1/admin/breakers/reset \
+  -H "Authorization: Bearer change-me" -H "Content-Type: application/json" \
+  -d '{"protocol":"chat","provider":"primary"}'
+```
+
+筛选字段可以只传一个，也可以留空。**body 为空或字段全空会复位所有熔断器**，会把全部冷却中的上游立刻重新放流量，调用前先确认上游已经恢复。复位会清除冷却和探针状态，并让复位前已发出的请求结果失效，避免迟到失败把刚复位的熔断器再次打开。
+
 ## 故障注入基准
 
 `tests/stream_benchmark_test.go` 用两个本地假上游（主 + 备用）复现五类流式故障，统计每个请求实际打到上游的次数、客户端完成率和首帧后截断数：

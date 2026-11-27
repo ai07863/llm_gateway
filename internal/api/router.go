@@ -100,7 +100,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	}
 
 	registerModels(v1, models)
-	registerAdmin(v1, repo)
+	registerAdmin(v1, repo, streamRouter)
 	registerPricing(v1)
 	registerSummary(v1, repo, s, providers...)
 	registerRequests(v1, repo)

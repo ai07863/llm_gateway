@@ -37,6 +37,10 @@
   th:nth-child(-n+3), td:nth-child(-n+3) { text-align:left; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#9ca3af; margin-right:6px; }
   .dot.on { background:var(--good); }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px; }
+  .tag.open { background:#fee2e2; color:var(--bad); }
+  .tag.probing { background:#fef3c7; color:var(--warn); }
+  .tag.closed { background:#dcfce7; color:var(--good); }
   .empty { color:var(--muted); padding:20px; text-align:center; }
   .hidden { display:none !important; }
   #budget-text { margin-bottom:2px; }
@@ -124,6 +128,12 @@
   </section>
 
   <section class="card">
+    <h2>流式熔断</h2>
+    <div class="muted" style="margin-bottom:8px">连续失败达到阈值后按协议与供应商隔离；冷却结束只放一个探针，探针成功才恢复。</div>
+    <table id="breakers"><thead><tr><th>协议</th><th>供应商</th><th>状态</th><th>失败 / 阈值</th><th>冷却</th><th>操作</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section class="card">
     <h2>调用明细</h2>
     <div class="row" style="margin-bottom:10px">
       <select id="f-provider" onchange="applyFilters()"><option value="">全部供应商</option></select>
@@ -203,10 +213,13 @@ function saveToken() {
   refreshAll();
 }
 
-async function api(path) {
+async function api(path, options) {
   let res;
+  const opts = Object.assign({}, options || {});
+  const headers = Object.assign({ Authorization: 'Bearer ' + S.token }, opts.headers || {});
+  if (opts.body) headers['Content-Type'] = 'application/json';
   try {
-    res = await fetch(path, { headers: { Authorization: 'Bearer ' + S.token } });
+    res = await fetch(path, Object.assign(opts, { headers }));
   } catch (e) {
     throw new Error('网络错误，无法连接网关');
   }
@@ -476,6 +489,49 @@ async function loadHealth() {
   }
 }
 
+function renderBreakers(breakers) {
+  const tb = $('breakers').querySelector('tbody');
+  if (!breakers || !breakers.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">暂无熔断记录</td></tr>';
+    return;
+  }
+  tb.innerHTML = breakers.map((b) => {
+    const state = b.probing ? '探测中' : (b.open ? '已打开' : '正常');
+    const cls = b.probing ? 'probing' : (b.open ? 'open' : 'closed');
+    let cooldown = '-';
+    if (b.open) cooldown = b.retry_in_seconds > 0 ? b.retry_in_seconds + ' 秒后探测' : '等待探针';
+    const reset = '<button onclick="resetBreaker(\'' + esc(b.protocol) + '\',\'' + esc(b.provider) + '\')"' + (b.open ? '' : ' disabled') + '>重置</button>';
+    return '<tr><td>' + esc(b.protocol) + '</td><td>' + esc(b.provider) + '</td><td><span class="tag ' + cls + '">' + state + '</span></td><td>' + int(b.failures) + ' / ' + int(b.threshold) + '</td><td>' + cooldown + '</td><td>' + reset + '</td></tr>';
+  }).join('');
+}
+
+async function loadBreakers() {
+  if (!S.token) return;
+  try {
+    const out = await api('/v1/admin/breakers');
+    renderBreakers(out.breakers);
+  } catch (e) {
+    if (e.message === 'unauthorized') return;
+    setConn(false);
+    showError(e.message);
+  }
+}
+
+async function resetBreaker(protocol, provider) {
+  if (!confirm('确认重置 ' + protocol + '/' + provider + ' 的流式熔断器？')) return;
+  try {
+    const out = await api('/v1/admin/breakers/reset', {
+      method: 'POST',
+      body: JSON.stringify({ protocol: protocol, provider: provider }),
+    });
+    if (!out.reset) showError('没有找到匹配的熔断器');
+    await loadBreakers();
+  } catch (e) {
+    if (e.message === 'unauthorized') return;
+    showError(e.message);
+  }
+}
+
 function filterParams() {
   const p = new URLSearchParams();
   const provider = $('f-provider').value;
@@ -546,6 +602,7 @@ function nextPage() {
 function refreshAll() {
   loadSummary();
   loadHealth();
+  loadBreakers();
   loadRecords();
   startStream();
 }
@@ -623,6 +680,7 @@ function boot() {
     if (!S.token || document.hidden) return;
     loadSummary();
     loadHealth();
+    loadBreakers();
   }, 10000);
 }
 

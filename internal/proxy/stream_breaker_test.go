@@ -127,3 +127,54 @@ func TestBreakerSnapshotReportsPerProtocolCircuits(t *testing.T) {
 		t.Fatalf("responses circuit not reported as closed: %+v", closed)
 	}
 }
+
+func TestResetBreakersClearsOnlyMatchingCircuits(t *testing.T) {
+	now := time.Unix(100, 0)
+	router := newStreamRouter(1, time.Minute)
+	primary := Target{Provider: fakeProvider{name: "primary"}, Model: "m"}
+	backup := Target{Provider: fakeProvider{name: "backup"}, Model: "m"}
+	for _, key := range []string{
+		streamBreakerKey("chat", primary),
+		streamBreakerKey("chat", backup),
+		streamBreakerKey("responses", primary),
+	} {
+		router.breaker.finish(mustAcquireBreaker(t, router.breaker, key, now), breakerFailure, now)
+	}
+
+	if got := router.ResetBreakers("chat", "primary"); got != 1 {
+		t.Fatalf("want one matched circuit, got %d", got)
+	}
+	snapshot := router.BreakerSnapshot()
+	for _, status := range snapshot {
+		wantOpen := status.Protocol == "responses" || status.Provider == "backup"
+		if status.Open != wantOpen {
+			t.Fatalf("circuit %s/%s open=%v, want %v", status.Protocol, status.Provider, status.Open, wantOpen)
+		}
+	}
+	if got := router.ResetBreakers("", ""); got != 3 {
+		t.Fatalf("reset all should report three circuits, got %d", got)
+	}
+	for _, status := range router.BreakerSnapshot() {
+		if status.Open || status.Failures != 0 {
+			t.Fatalf("circuit survived reset: %+v", status)
+		}
+	}
+}
+
+func TestResetBreakersRejectsLateFinishFromOldGeneration(t *testing.T) {
+	now := time.Unix(100, 0)
+	router := newStreamRouter(1, time.Minute)
+	key := streamBreakerKey("chat", Target{Provider: fakeProvider{name: "primary"}, Model: "m"})
+	permit := mustAcquireBreaker(t, router.breaker, key, now)
+	router.breaker.finish(permit, breakerFailure, now)
+	if got := router.ResetBreakers("chat", "primary"); got != 1 {
+		t.Fatalf("want one reset, got %d", got)
+	}
+
+	router.breaker.finish(permit, breakerFailure, now)
+	status := router.BreakerSnapshot()[0]
+	if status.Open || status.Failures != 0 {
+		t.Fatalf("late finish re-opened reset circuit: %+v", status)
+	}
+	mustAcquireBreaker(t, router.breaker, key, now)
+}
