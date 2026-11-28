@@ -271,4 +271,8 @@ func TestChatCoalescesConcurrentCacheMisses(t *testing.T) {
 	if paid != 1 || hits != 1 {
 		t.Fatalf("want one paid and one cache-hit record, got paid=%d hits=%d: %+v", paid, hits, recs)
 	}
+	out := scrapeMetrics(gw.Config.Handler)
+	if !strings.Contains(out, `gateway_cache_hits_total{layer="coalesced"} 1`) {
+		t.Fatalf("missing coalesced cache metric in %s", out)
+	}
 }

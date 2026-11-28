@@ -23,6 +23,7 @@ type Registry struct {
 	Requests         *prometheus.CounterVec
 	Latency          *prometheus.HistogramVec
 	Tokens           *prometheus.CounterVec
+	CacheHits        *prometheus.CounterVec
 	StreamAttempts   *prometheus.CounterVec
 	StreamFirstEvent *prometheus.HistogramVec
 	StreamFirstText  *prometheus.HistogramVec
@@ -45,6 +46,9 @@ func New() *Registry {
 		Tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_tokens_total", Help: "tokens used",
 		}, []string{"provider", "kind"}),
+		CacheHits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_cache_hits_total", Help: "responses served from the cache by layer",
+		}, []string{"layer"}),
 		StreamAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_stream_attempts_total", Help: "upstream streaming attempts",
 		}, []string{"protocol", "provider"}),
@@ -63,7 +67,7 @@ func New() *Registry {
 			Name: "gateway_stream_breaker_failures", Help: "consecutive streaming failures for a protocol/provider circuit",
 		}, []string{"protocol", "provider"}),
 	}
-	reg.MustRegister(m.Requests, m.Latency, m.Tokens, m.StreamAttempts, m.StreamFirstEvent, m.StreamFirstText,
+	reg.MustRegister(m.Requests, m.Latency, m.Tokens, m.CacheHits, m.StreamAttempts, m.StreamFirstEvent, m.StreamFirstText,
 		m.BreakerOpen, m.BreakerFailures)
 	return m
 }

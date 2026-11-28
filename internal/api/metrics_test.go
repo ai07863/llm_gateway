@@ -61,6 +61,35 @@ func TestChatSuccessRecordsMetrics(t *testing.T) {
 	}
 }
 
+func TestCacheMetricsSeparateExactAndSemanticHits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream, chatCalls := embeddingUpstream(t)
+	defer upstream.Close()
+
+	r := NewRouter(config.Settings{
+		GatewayToken: "tok", DBPath: "file:" + newRequestID() + "?mode=memory&cache=shared", BudgetMonthlyLimit: 100,
+		Providers: []config.ProviderConfig{{Name: "up", BaseURL: upstream.URL, APIKey: "k", Model: "deepseek-chat", EmbedModel: "embed"}},
+	})
+
+	exact := `{"model":"deepseek-chat","messages":[{"role":"user","content":"alpha"}]}`
+	sendChat(t, r, exact)
+	sendChat(t, r, exact)
+	sendChat(t, r, `{"model":"deepseek-chat","messages":[{"role":"user","content":"beta"}]}`)
+
+	if got := chatCalls(); got != 1 {
+		t.Fatalf("the semantic request should reuse the first answer, chat calls = %d", got)
+	}
+	out := scrapeMetrics(r)
+	for _, want := range []string{
+		`gateway_cache_hits_total{layer="exact"} 1`,
+		`gateway_cache_hits_total{layer="semantic"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing metric %q in %s", want, out)
+		}
+	}
+}
+
 func scrapeMetrics(r http.Handler) string {
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	req.Header.Set("Authorization", "Bearer tok")

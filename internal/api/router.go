@@ -196,6 +196,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			if useCache {
 				if cached, ok := exact.Get(key); ok {
 					m.Requests.WithLabelValues("cache", "hit").Inc()
+					m.CacheHits.WithLabelValues("exact").Inc()
 					recordCacheHit(req.Model, cached.PromptTokens, cached.CompletionTokens)
 					return provider.ChatResponse{Model: req.Model, Content: cached.Content, PromptTokens: cached.PromptTokens, CompletionTokens: cached.CompletionTokens, TotalTokens: cached.PromptTokens + cached.CompletionTokens}, nil
 				}
@@ -206,6 +207,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			if useCache && semantic != nil && lastUser != "" {
 				if hit, vec, ok := semantic.Lookup(c.Request.Context(), scope, lastUser); ok {
 					m.Requests.WithLabelValues("cache", "hit").Inc()
+					m.CacheHits.WithLabelValues("semantic").Inc()
 					recordCacheHit(req.Model, hit.PromptTokens, hit.CompletionTokens)
 					return provider.ChatResponse{Model: req.Model, Content: hit.Content, PromptTokens: hit.PromptTokens, CompletionTokens: hit.CompletionTokens, TotalTokens: hit.PromptTokens + hit.CompletionTokens}, nil
 				} else {
@@ -266,6 +268,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			}
 			if shared {
 				m.Requests.WithLabelValues("cache", "hit").Inc()
+				m.CacheHits.WithLabelValues("coalesced").Inc()
 				recordCacheHit(resp.Model, resp.PromptTokens, resp.CompletionTokens)
 			}
 			return resp, nil
@@ -276,6 +279,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 			if useCache {
 				if cached, ok := exact.Get(key); ok {
 					m.Requests.WithLabelValues("cache", "hit").Inc()
+					m.CacheHits.WithLabelValues("exact").Inc()
 					recordCacheHit(req.Model, cached.PromptTokens, cached.CompletionTokens)
 					// A cache hit has no upstream attempt; record zero latency so
 					// dashboards do not need a separate provider label for it.
