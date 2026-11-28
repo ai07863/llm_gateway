@@ -113,6 +113,7 @@ func NewRouter(s config.Settings) *gin.Engine {
 	registerEmbeddings(v1, providers)
 
 	exact := cache.NewExact(10 * time.Minute)
+	flights := newFlightGroup()
 	var semantic *cache.Semantic
 	if len(providers) > 0 && s.Providers[0].EmbedModel != "" {
 		if emb, ok := providers[0].(provider.Embedder); ok {
@@ -228,22 +229,45 @@ func NewRouter(s config.Settings) *gin.Engine {
 				return provider.ChatResponse{}, errors.New("no provider configured")
 			}
 			start := time.Now()
-			resp, used, err := proxy.ChatWithFailover(c.Request.Context(), targetsForModel(req.Model), req)
+			// The upstream call and its accounting run once per exact request,
+			// even when several clients ask for the same uncached prompt at the
+			// same moment. Followers replay the leader's answer as a cache hit,
+			// so concurrent misses neither multiply upstream spend nor double
+			// count it in usage records.
+			upstream := func() (provider.ChatResponse, error) {
+				resp, used, err := proxy.ChatWithFailover(c.Request.Context(), targetsForModel(req.Model), req)
+				if err != nil {
+					return provider.ChatResponse{}, err
+				}
+				if useCache {
+					exact.Set(key, cache.CachedResult{Content: resp.Content, PromptTokens: resp.PromptTokens, CompletionTokens: resp.CompletionTokens})
+					if semantic != nil {
+						_ = semantic.Store(scope, semanticVec, cache.CachedResult{Content: resp.Content, PromptTokens: resp.PromptTokens, CompletionTokens: resp.CompletionTokens})
+					}
+				}
+				recordUsage(resp.Model, used.Name(), resp.PromptTokens, resp.CompletionTokens)
+				m.Latency.WithLabelValues(used.Name()).Observe(time.Since(start).Seconds())
+				m.Requests.WithLabelValues(used.Name(), "200").Inc()
+				m.Tokens.WithLabelValues(used.Name(), "prompt").Add(float64(resp.PromptTokens))
+				m.Tokens.WithLabelValues(used.Name(), "completion").Add(float64(resp.CompletionTokens))
+				return resp, nil
+			}
+			var resp provider.ChatResponse
+			var err error
+			shared := false
+			if useCache {
+				resp, shared, err = flights.Do(c.Request.Context(), key, upstream)
+			} else {
+				resp, err = upstream()
+			}
 			if err != nil {
 				m.Requests.WithLabelValues("unknown", "502").Inc()
 				return provider.ChatResponse{}, err
 			}
-			if useCache {
-				exact.Set(key, cache.CachedResult{Content: resp.Content, PromptTokens: resp.PromptTokens, CompletionTokens: resp.CompletionTokens})
-				if semantic != nil {
-					_ = semantic.Store(scope, semanticVec, cache.CachedResult{Content: resp.Content, PromptTokens: resp.PromptTokens, CompletionTokens: resp.CompletionTokens})
-				}
+			if shared {
+				m.Requests.WithLabelValues("cache", "hit").Inc()
+				recordCacheHit(resp.Model, resp.PromptTokens, resp.CompletionTokens)
 			}
-			recordUsage(resp.Model, used.Name(), resp.PromptTokens, resp.CompletionTokens)
-			m.Latency.WithLabelValues(used.Name()).Observe(time.Since(start).Seconds())
-			m.Requests.WithLabelValues(used.Name(), "200").Inc()
-			m.Tokens.WithLabelValues(used.Name(), "prompt").Add(float64(resp.PromptTokens))
-			m.Tokens.WithLabelValues(used.Name(), "completion").Add(float64(resp.CompletionTokens))
 			return resp, nil
 		},
 		func(c *gin.Context, req provider.ChatRequest) error {
