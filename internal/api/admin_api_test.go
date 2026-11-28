@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,6 +219,31 @@ func TestHealthEndpoint(t *testing.T) {
 	if len(body.ByStatus) != 2 {
 		t.Fatalf("by_status: %+v", body.ByStatus)
 	}
+}
+
+func TestHealthReportsCacheHitsSinceStartup(t *testing.T) {
+	m := metrics.New()
+	r := gin.New()
+	registerHealth(r.Group("/v1"), m)
+	check := func(want map[string]int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/admin/health", nil))
+		var body struct {
+			Hits map[string]int `json:"cache_hits_by_layer"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != http.StatusOK || !maps.Equal(body.Hits, want) {
+			t.Fatalf("status %d, hits %v, want %v", w.Code, body.Hits, want)
+		}
+	}
+	check(map[string]int{"exact": 0, "semantic": 0, "coalesced": 0})
+	m.CacheHits.WithLabelValues("exact").Add(7)
+	m.CacheHits.WithLabelValues("semantic").Inc()
+	m.CacheHits.WithLabelValues("coalesced").Add(31)
+	check(map[string]int{"exact": 7, "semantic": 1, "coalesced": 31})
 }
 
 type snapshotRepo struct {

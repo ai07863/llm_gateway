@@ -86,8 +86,8 @@ func BenchmarkResponsesStream(b *testing.B) {
 			b.ReportMetric(float64(partial), "partial")
 			b.ReportMetric(float64(len(events)), "event-samples")
 			b.ReportMetric(float64(len(deltas)), "text-samples")
-			b.ReportMetric(streamP95Millis(events), "event-p95-ms")
-			b.ReportMetric(streamP95Millis(deltas), "text-p95-ms")
+			b.ReportMetric(p95Millis(events), "event-p95-ms")
+			b.ReportMetric(p95Millis(deltas), "text-p95-ms")
 		})
 	}
 }
@@ -185,8 +185,8 @@ func observeStream(client *http.Client, url string, id int) streamObservation {
 	return sample
 }
 
-// Nearest-rank p95 over requests that actually received the event.
-func streamP95Millis(samples []time.Duration) float64 {
+// Nearest-rank p95 over the supplied observations.
+func p95Millis(samples []time.Duration) float64 {
 	if len(samples) == 0 {
 		return math.NaN()
 	}

@@ -25,6 +25,9 @@
   .grid2 { display:grid; grid-template-columns:2fr 1fr; gap:16px; }
   @media (max-width: 900px){ .grid2 { grid-template-columns:1fr; } }
   .card h2 { font-size:14px; margin:0 0 10px; }
+  .cache-layers { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 24px; }
+  .cache-layers h2 { margin:0; }
+  .cache-layers strong { font-variant-numeric:tabular-nums; }
   .chart-wrap { position:relative; height:260px; }
   canvas { max-width:100%; }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
@@ -72,8 +75,15 @@
     <div class="card kpi"><div class="label">本月花费（元）</div><div class="value" id="k-cost">-</div></div>
     <div class="card kpi"><div class="label">本月节省（元）</div><div class="value" id="k-saved">-</div></div>
     <div class="card kpi"><div class="label">本月请求数</div><div class="value" id="k-req">-</div></div>
-    <div class="card kpi"><div class="label">缓存命中率</div><div class="value" id="k-cache">-</div></div>
+    <div class="card kpi"><div class="label">本月缓存命中率</div><div class="value" id="k-cache">-</div></div>
     <div class="card kpi"><div class="label">本月 tokens</div><div class="value" id="k-tokens">-</div></div>
+  </section>
+
+  <section class="card cache-layers">
+    <h2>缓存命中次数 <span class="muted">本次启动以来</span></h2>
+    <span>精确命中 <strong id="h-cache-exact">-</strong></span>
+    <span>语义命中 <strong id="h-cache-semantic">-</strong></span>
+    <span>并发合并 <strong id="h-cache-coalesced">-</strong></span>
   </section>
 
   <section class="card">
@@ -476,6 +486,10 @@ async function loadHealth() {
     $('h-p50').textContent = ms(h.latency_ms.p50);
     $('h-p95').textContent = ms(h.latency_ms.p95);
     $('h-uptime').textContent = uptime(h.uptime_seconds);
+    for (const layer of ['exact', 'semantic', 'coalesced']) {
+      const count = h.cache_hits_by_layer?.[layer];
+      $('h-cache-' + layer).textContent = count == null ? '-' : int(count);
+    }
     const tb = $('status').querySelector('tbody');
     const rows = (h.by_status || []).slice().sort((a, b) => b.count - a.count).slice(0, 8);
     tb.innerHTML = rows.length

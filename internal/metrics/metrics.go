@@ -90,19 +90,21 @@ type LatencyMS struct {
 }
 
 type Snapshot struct {
-	RequestsTotal int           `json:"requests_total"`
-	ErrorRate     float64       `json:"error_rate"`
-	LatencyMS     LatencyMS     `json:"latency_ms"`
-	ByStatus      []StatusCount `json:"by_status"`
-	StartedAt     time.Time     `json:"started_at"`
-	UptimeSeconds int64         `json:"uptime_seconds"`
+	RequestsTotal    int               `json:"requests_total"`
+	CacheHitsByLayer map[string]uint64 `json:"cache_hits_by_layer"`
+	ErrorRate        float64           `json:"error_rate"`
+	LatencyMS        LatencyMS         `json:"latency_ms"`
+	ByStatus         []StatusCount     `json:"by_status"`
+	StartedAt        time.Time         `json:"started_at"`
+	UptimeSeconds    int64             `json:"uptime_seconds"`
 }
 
 func (m *Registry) Snapshot() Snapshot {
 	out := Snapshot{
-		ByStatus:      []StatusCount{},
-		StartedAt:     m.startedAt,
-		UptimeSeconds: int64(time.Since(m.startedAt).Seconds()),
+		ByStatus:         []StatusCount{},
+		CacheHitsByLayer: map[string]uint64{"exact": 0, "semantic": 0, "coalesced": 0},
+		StartedAt:        m.startedAt,
+		UptimeSeconds:    int64(time.Since(m.startedAt).Seconds()),
 	}
 	families, err := m.reg.Gather()
 	if err != nil {
@@ -116,6 +118,14 @@ func (m *Registry) Snapshot() Snapshot {
 
 	for _, family := range families {
 		switch family.GetName() {
+		case "gateway_cache_hits_total":
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "layer" {
+						out.CacheHitsByLayer[label.GetValue()] = uint64(metric.GetCounter().GetValue())
+					}
+				}
+			}
 		case "gateway_requests_total":
 			for _, metric := range family.GetMetric() {
 				labels := map[string]string{}
