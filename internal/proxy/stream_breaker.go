@@ -98,6 +98,7 @@ func (b *streamBreaker) finish(p breakerPermit, result breakerResult, now time.T
 type BreakerStatus struct {
 	Protocol       string    `json:"protocol"`
 	Provider       string    `json:"provider"`
+	Model          string    `json:"model,omitempty"`
 	Failures       int       `json:"failures"`
 	Threshold      int       `json:"threshold"`
 	Open           bool      `json:"open"`
@@ -115,7 +116,7 @@ func (r *StreamRouter) BreakerSnapshot() []BreakerStatus {
 	now := time.Now()
 	out := make([]BreakerStatus, 0, len(r.breaker.states))
 	for key, state := range r.breaker.states {
-		protocol, provider, _ := strings.Cut(key, ":")
+		protocol, provider, model := splitBreakerKey(key)
 		open := state.failures >= r.breaker.threshold
 		retryIn := 0
 		if open && now.Before(state.nextProbe) {
@@ -124,6 +125,7 @@ func (r *StreamRouter) BreakerSnapshot() []BreakerStatus {
 		out = append(out, BreakerStatus{
 			Protocol:       protocol,
 			Provider:       provider,
+			Model:          model,
 			Failures:       state.failures,
 			Threshold:      r.breaker.threshold,
 			Open:           open,
@@ -136,9 +138,20 @@ func (r *StreamRouter) BreakerSnapshot() []BreakerStatus {
 		if out[i].Protocol != out[j].Protocol {
 			return out[i].Protocol < out[j].Protocol
 		}
-		return out[i].Provider < out[j].Provider
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		return out[i].Model < out[j].Model
 	})
 	return out
+}
+
+// splitBreakerKey decodes a "protocol:provider[:model]" circuit key. Model is
+// empty for circuits recorded before keys carried a model scope.
+func splitBreakerKey(key string) (protocol, provider, model string) {
+	protocol, rest, _ := strings.Cut(key, ":")
+	provider, model, _ = strings.Cut(rest, ":")
+	return
 }
 
 // ResetBreakers clears matching circuits and invalidates in-flight permits so a
@@ -151,11 +164,13 @@ func (r *StreamRouter) ResetBreakers(protocol, provider string) int {
 
 	reset := 0
 	for key, state := range r.breaker.states {
-		keyProtocol, keyProvider, _ := strings.Cut(key, ":")
+		keyProtocol, keyProvider, keyModel := splitBreakerKey(key)
 		if protocol != "" && keyProtocol != protocol {
 			continue
 		}
-		if provider != "" && keyProvider != provider {
+		// provider may be a bare provider name ("primary") or a scoped
+		// provider+model ("primary:m") to reset a single circuit.
+		if provider != "" && keyProvider != provider && keyProvider+":"+keyModel != provider {
 			continue
 		}
 		state.failures = 0

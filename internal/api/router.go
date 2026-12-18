@@ -163,28 +163,41 @@ func NewRouter(s config.Settings) *gin.Engine {
 		// catchAll: subscription providers that accept any slug; they are only
 		//   used when nobody owns the model, never as a failover for a paid
 		//   model (the subscription backend would reject that slug anyway).
-		// others: remaining providers, tried last with their own model.
-		var owners, catchAll, others []proxy.Target
+		// others: remaining non-subscription providers, tried last only as a
+		//   fallback for non-subscription models so a GPT/subscription request
+		//   never silently falls back to an unrelated model such as DeepSeek.
+		var owners, subOwners, catchAll, others []proxy.Target
 		for i, pc := range s.Providers {
+			tgt := proxy.Target{Provider: providers[i], Model: model}
 			switch {
 			case pc.OwnsModel(model):
-				owners = append(owners, proxy.Target{Provider: providers[i], Model: model})
+				if pc.Subscription {
+					subOwners = append(subOwners, tgt)
+				} else {
+					owners = append(owners, tgt)
+				}
 			case pc.Subscription && pc.AnyModel:
-				catchAll = append(catchAll, proxy.Target{Provider: providers[i], Model: model})
-			default:
+				catchAll = append(catchAll, tgt)
+			case !pc.Subscription:
 				others = append(others, proxy.Target{Provider: providers[i], Model: pc.Model})
 			}
+		}
+		if len(subOwners) > 0 {
+			return append(subOwners, catchAll...)
 		}
 		if len(owners) > 0 {
 			return append(owners, others...)
 		}
 		if len(catchAll) > 0 {
-			return append(catchAll, others...)
+			return catchAll
+		}
+		if len(others) > 0 {
+			return others
 		}
 		if len(providers) == 0 {
 			return nil
 		}
-		return append([]proxy.Target{{Provider: providers[0], Model: model}}, others...)
+		return []proxy.Target{{Provider: providers[0], Model: model}}
 	}
 
 	registerChat(v1,

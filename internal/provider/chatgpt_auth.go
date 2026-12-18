@@ -157,7 +157,8 @@ func (a *chatGPTAuth) expiredLocked() bool {
 }
 
 // reloadAuthLocked adopts the token Codex wrote when it is at least as fresh as
-// ours. Comparing JWT expiry (not file mtime) keeps our rotated refresh token
+// ours, or unconditionally when Codex switched to a different account.
+// Comparing JWT expiry for the same account keeps our rotated refresh token
 // when auth.json still holds the previous one.
 func (a *chatGPTAuth) reloadAuthLocked(force bool) {
 	if a.authPath == "" {
@@ -181,15 +182,24 @@ func (a *chatGPTAuth) reloadAuthLocked(force bool) {
 		return
 	}
 	tok := f.Tokens.AccessToken
-	if a.access != "" && tokenExpiry(tok).Before(tokenExpiry(a.access)) {
+	newAcct := f.Tokens.AccountID
+	if newAcct == "" {
+		newAcct = ChatGPTAccountID(tok)
+	}
+	curAcct := a.accountID
+	if curAcct == "" {
+		curAcct = ChatGPTAccountID(a.access)
+	}
+	switched := newAcct != "" && curAcct != "" && newAcct != curAcct
+	if a.access != "" && !switched && tokenExpiry(tok).Before(tokenExpiry(a.access)) {
 		return
 	}
 	a.access = tok
-	if f.Tokens.RefreshToken != "" {
+	if switched || f.Tokens.RefreshToken != "" {
 		a.refresh = f.Tokens.RefreshToken
 	}
-	if f.Tokens.AccountID != "" {
-		a.accountID = f.Tokens.AccountID
+	if switched || newAcct != "" {
+		a.accountID = newAcct
 	}
 	a.expiry = tokenExpiry(tok)
 }

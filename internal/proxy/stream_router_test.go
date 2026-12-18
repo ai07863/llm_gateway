@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -572,5 +573,84 @@ func TestResponsesClientErrorDoesNotTripBreaker(t *testing.T) {
 	}
 	if _, ok := router.breaker.acquire(streamBreakerKey("responses", tgt), time.Now()); !ok {
 		t.Fatal("client error must not open the circuit")
+	}
+}
+
+// A circuit tripped by one model must not block other models served by the
+// same provider. When a request is skipped because its own circuit is open,
+// the error must say so instead of claiming no provider supports the protocol.
+func TestResponsesBreakerIsScopedPerModel(t *testing.T) {
+	fastRetry(t)
+	router := newStreamRouter(1, time.Minute)
+	fail := true
+	primary := responsesStreamFixture{fakeProvider{name: "primary"}, func(context.Context) (<-chan provider.ResponsesChunk, error) {
+		if fail {
+			return nil, provider.NewStatusError("primary", 503, "boom")
+		}
+		return responsesChunks(provider.ResponsesChunk{Raw: "data: ok\n\n"}, provider.ResponsesChunk{Done: true}), nil
+	}}
+
+	first := Target{Provider: primary, Model: "m1"}
+	if _, err := router.ResponsesStream(context.Background(), []Target{first}, provider.ResponsesRequest{Stream: true}); err == nil {
+		t.Fatal("m1 should fail and open its circuit")
+	}
+	if _, err := router.ResponsesStream(context.Background(), []Target{first}, provider.ResponsesRequest{Stream: true}); err == nil || !strings.Contains(err.Error(), "circuit open") {
+		t.Fatalf("want circuit-open error for m1, got %v", err)
+	}
+
+	fail = false
+	second := Target{Provider: primary, Model: "m2"}
+	result, err := router.ResponsesStream(context.Background(), []Target{second}, provider.ResponsesRequest{Stream: true})
+	if err != nil {
+		t.Fatalf("m2 must not be blocked by m1's circuit: %v", err)
+	}
+	for range result.Chunks {
+	}
+}
+
+type skipBreakerResponsesFixture struct {
+	responsesStreamFixture
+}
+
+func (skipBreakerResponsesFixture) SkipCircuitBreaker() bool { return true }
+
+func TestResponsesSkipBreakerDoesNotOpenCircuit(t *testing.T) {
+	fastRetry(t)
+	router := newStreamRouter(1, time.Minute)
+	var hits int
+	upstream := skipBreakerResponsesFixture{responsesStreamFixture{fakeProvider{name: "cockpit"}, func(context.Context) (<-chan provider.ResponsesChunk, error) {
+		hits++
+		if hits <= 2 {
+			return nil, provider.NewStatusError("cockpit", 502, "transient")
+		}
+		return responsesChunks(provider.ResponsesChunk{Raw: "data: ok\n\n"}, provider.ResponsesChunk{Done: true}), nil
+	}}}
+
+	res, err := router.ResponsesStream(context.Background(), []Target{{upstream, "gpt-6.3-astra"}}, provider.ResponsesRequest{Stream: true})
+	if err != nil {
+		t.Fatalf("SkipBreaker target must recover within retries instead of opening circuit: %v", err)
+	}
+	drainResponses(res.Chunks)
+	if hits != 3 {
+		t.Fatalf("want 3 attempts reaching upstream, got %d", hits)
+	}
+	if len(router.BreakerSnapshot()) != 0 {
+		t.Fatalf("SkipBreaker target must not populate breaker state, got %+v", router.BreakerSnapshot())
+	}
+}
+
+func TestResponsesRetriesInSingleRequestCountOnceAgainstBreaker(t *testing.T) {
+	fastRetry(t)
+	router := newStreamRouter(2, time.Minute)
+	primary := responsesStreamFixture{fakeProvider{name: "single-count"}, func(context.Context) (<-chan provider.ResponsesChunk, error) {
+		return nil, provider.NewStatusError("single-count", 503, "down")
+	}}
+	tgt := Target{Provider: primary, Model: "m"}
+
+	if _, err := router.ResponsesStream(context.Background(), []Target{tgt}, provider.ResponsesRequest{Stream: true}); err == nil {
+		t.Fatal("expected error")
+	}
+	if got := breakerFailuresFor(router, "responses", tgt); got != 1 {
+		t.Fatalf("multiple retries in one request must count once against breaker, got %d", got)
 	}
 }

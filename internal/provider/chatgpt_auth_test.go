@@ -257,3 +257,38 @@ func TestChatGPTRetriesOnceOn401(t *testing.T) {
 		t.Errorf("tokens = %d", res.TotalTokens)
 	}
 }
+
+func TestChatGPTAuthReloadsSwitchedAccountWithEarlierExpiry(t *testing.T) {
+	dir := t.TempDir()
+	p, authPath, _ := authProvider(t, dir, "http://127.0.0.1:1", false)
+
+	acct1Tok := jwtExpiring(t, time.Now().Add(5*time.Hour))
+	writeCodexAuth(t, authPath, acct1Tok, "rt-1", "acct-1")
+
+	tok, acct, err := p.auth.Token(context.Background())
+	if err != nil {
+		t.Fatalf("Token acct-1: %v", err)
+	}
+	if tok != acct1Tok || acct != "acct-1" {
+		t.Fatalf("got (%q, %q), want acct-1", tok, acct)
+	}
+
+	// Switch to a different account whose JWT expires earlier than acct-1.
+	acct2Tok := jwtExpiring(t, time.Now().Add(time.Hour))
+	writeCodexAuth(t, authPath, acct2Tok, "", "acct-2")
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(authPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, acct, err = p.auth.Token(context.Background())
+	if err != nil {
+		t.Fatalf("Token acct-2: %v", err)
+	}
+	if tok != acct2Tok || acct != "acct-2" {
+		t.Fatalf("switched account must override earlier expiry: got (%q, %q), want (%q, acct-2)", tok, acct, acct2Tok)
+	}
+	if p.auth.refresh != "" {
+		t.Errorf("old account refresh token leaked across switch: %q", p.auth.refresh)
+	}
+}

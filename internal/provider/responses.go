@@ -65,8 +65,10 @@ type responsesPayload struct {
 }
 
 // prepareResponsesBody rewrites the top-level model and, for streams, forces
-// stream=true while leaving every other client field untouched.
-func prepareResponsesBody(raw []byte, model string, stream bool) ([]byte, error) {
+// stream=true while leaving every other client field untouched. When
+// subscription is true (e.g. Cockpit pooling ChatGPT accounts), it keeps
+// encrypted reasoning blobs and drops non-OpenAI reasoning items instead.
+func prepareResponsesBody(raw []byte, model string, stream, subscription bool) ([]byte, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
@@ -79,12 +81,42 @@ func prepareResponsesBody(raw []byte, model string, stream bool) ([]byte, error)
 	if stream {
 		m["stream"] = json.RawMessage("true")
 	}
-	if in, ok := m["input"]; ok {
+	if subscription {
+		sanitizeInputItems(m)
+	} else if in, ok := m["input"]; ok {
 		if fixed, changed := stripEncryptedContentParts(in); changed {
 			m["input"] = fixed
 		}
 	}
 	return json.Marshal(m)
+}
+
+func (p *openAICompat) newResponsesHTTPRequest(ctx context.Context, req ResponsesRequest, stream bool) (*http.Request, error) {
+	body, err := prepareResponsesBody(req.Raw, req.Model, stream, p.cfg.Subscription)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(p.cfg.BaseURL, "/")+"/responses", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+	if req.SessionID != "" {
+		httpReq.Header.Set("session_id", req.SessionID)
+	}
+	if req.ConversationID != "" {
+		httpReq.Header.Set("conversation_id", req.ConversationID)
+	}
+	if ua := sanitizeHeaderValue(req.UserAgent); ua != "" {
+		httpReq.Header.Set("User-Agent", ua)
+	}
+	for name, value := range req.ExtraHeaders {
+		if value != "" {
+			httpReq.Header.Set(name, value)
+		}
+	}
+	return httpReq, nil
 }
 
 // stripEncryptedContentParts removes content parts of type "encrypted_content"
@@ -150,16 +182,10 @@ func stripEncryptedContentParts(raw json.RawMessage) (json.RawMessage, bool) {
 }
 
 func (p *openAICompat) Responses(ctx context.Context, req ResponsesRequest) (ResponsesResult, error) {
-	body, err := prepareResponsesBody(req.Raw, req.Model, false)
+	httpReq, err := p.newResponsesHTTPRequest(ctx, req, false)
 	if err != nil {
 		return ResponsesResult{}, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+"/responses", bytes.NewReader(body))
-	if err != nil {
-		return ResponsesResult{}, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 
 	res, err := p.client.Do(httpReq)
 	if err != nil {
@@ -208,16 +234,10 @@ type responsesEvent struct {
 }
 
 func (p *openAICompat) ResponsesStream(ctx context.Context, req ResponsesRequest) (<-chan ResponsesChunk, error) {
-	body, err := prepareResponsesBody(req.Raw, req.Model, true)
+	httpReq, err := p.newResponsesHTTPRequest(ctx, req, true)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+"/responses", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 
 	res, err := p.streamClient.Do(httpReq)
 	if err != nil {

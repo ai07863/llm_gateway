@@ -272,8 +272,57 @@ func TestOpenAICompatResponsesStreamStopsAfterTerminalEvent(t *testing.T) {
 				}
 				return
 			}
-		case <-timeout:
+			case <-timeout:
 			t.Fatal("timed out waiting for Done; reader must stop after terminal event")
 		}
+	}
+}
+
+func TestOpenAICompatSubscriptionForwardsCodexHeadersAndSanitizesReasoning(t *testing.T) {
+	var gotSession, gotConv, gotUA, gotTurnState string
+	var gotBody map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSession = r.Header.Get("session_id")
+		gotConv = r.Header.Get("conversation_id")
+		gotUA = r.Header.Get("User-Agent")
+		gotTurnState = r.Header.Get("x-codex-turn-state")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data:{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
+	}))
+	defer srv.Close()
+
+	p := NewOpenAICompat(config.ProviderConfig{
+		Name: "cockpit", BaseURL: srv.URL, APIKey: "agt", Model: "gpt-6.3-astra",
+		Subscription: true, HeaderTimeout: 500 * time.Millisecond,
+	}).(ResponsesProvider)
+	raw := `{"model":"gpt-6.3-astra","input":[{"type":"reasoning","id":"rs_no_enc","content":["thought"]},{"type":"reasoning","id":"rs_enc","encrypted_content":"blob","content":["x"]},{"type":"message","role":"user","content":"hi"}]}`
+	ch, err := p.ResponsesStream(context.Background(), ResponsesRequest{
+		Model:          "gpt-6.3-astra",
+		Stream:         true,
+		Raw:            []byte(raw),
+		SessionID:      "sess-1",
+		ConversationID: "conv-1",
+		UserAgent:      "codex_cli_rs/0.166.0",
+		ExtraHeaders:   map[string]string{"x-codex-turn-state": "ts-1"},
+	})
+	if err != nil {
+		t.Fatalf("stream error: %v", err)
+	}
+	for c := range ch {
+		if c.Done && c.Err != nil {
+			t.Fatalf("unexpected stream err: %v", c.Err)
+		}
+	}
+	if gotSession != "sess-1" || gotConv != "conv-1" || gotUA != "codex_cli_rs/0.166.0" || gotTurnState != "ts-1" {
+		t.Fatalf("codex headers lost: sess=%q conv=%q ua=%q ts=%q", gotSession, gotConv, gotUA, gotTurnState)
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(gotBody["input"], &items); err != nil {
+		t.Fatalf("decode input: %v", err)
+	}
+	if len(items) != 2 || string(items[0]["id"]) != `"rs_enc"` {
+		t.Fatalf("expected unencrypted reasoning dropped and encrypted kept, got %s", gotBody["input"])
 	}
 }

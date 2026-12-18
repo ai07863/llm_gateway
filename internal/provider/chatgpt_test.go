@@ -168,11 +168,12 @@ func TestChatGPTStripsReasoningInputContent(t *testing.T) {
 	defer srv.Close()
 
 	p := newTestChatGPT(config.ProviderConfig{Name: "chatgpt", Kind: "chatgpt", BaseURL: srv.URL, APIKey: "opaque"})
-	raw := []byte(`{"model":"gpt-6.2-astra","input":[` +
-		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
-		`{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thinking"}],"encrypted_content":null},` +
-		`{"type":"reasoning","id":"rs_2","summary":[],"content":[]},` +
-		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
+	raw := []byte("{\"model\":\"gpt-6.2-astra\",\"input\":[" +
+		"{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}," +
+		"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"thinking\"}],\"encrypted_content\":null}," +
+		"{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[],\"content\":[]}," +
+		"{\"type\":\"reasoning\",\"id\":\"rs_3\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"kept\"}],\"encrypted_content\":\"blob\"}," +
+		"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}")
 	ch, err := p.ResponsesStream(context.Background(), ResponsesRequest{Model: "gpt-6.2-astra", Stream: true, Raw: raw})
 	if err != nil {
 		t.Fatalf("ResponsesStream: %v", err)
@@ -180,20 +181,25 @@ func TestChatGPTStripsReasoningInputContent(t *testing.T) {
 	for range ch {
 	}
 
-	if len(gotInput) != 4 {
-		t.Fatalf("upstream input has %d items, want 4", len(gotInput))
+	// Reasoning items without encrypted_content are dropped: the backend cannot
+	// resolve their ids when store=false, which fails the whole request.
+	if len(gotInput) != 3 {
+		t.Fatalf("upstream input has %d items, want 3 (two content-less reasoning items dropped)", len(gotInput))
+	}
+	if string(gotInput[1]["id"]) != "\"rs_3\"" {
+		t.Errorf("reasoning item with encrypted_content must survive, got id %s", string(gotInput[1]["id"]))
 	}
 	if string(gotInput[1]["content"]) != "[]" {
 		t.Errorf("reasoning content not stripped: %s", string(gotInput[1]["content"]))
 	}
-	if string(gotInput[2]["content"]) != "[]" {
-		t.Errorf("empty reasoning content changed: %s", string(gotInput[2]["content"]))
+	if string(gotInput[1]["encrypted_content"]) != "\"blob\"" {
+		t.Errorf("encrypted_content must be preserved: %s", string(gotInput[1]["encrypted_content"]))
 	}
 	if !strings.Contains(string(gotInput[0]["content"]), "input_text") {
 		t.Errorf("non-reasoning content must be preserved: %s", string(gotInput[0]["content"]))
 	}
-	if !strings.Contains(string(gotInput[3]["content"]), "output_text") {
-		t.Errorf("assistant content must be preserved: %s", string(gotInput[3]["content"]))
+	if !strings.Contains(string(gotInput[2]["content"]), "output_text") {
+		t.Errorf("assistant content must be preserved: %s", string(gotInput[2]["content"]))
 	}
 }
 

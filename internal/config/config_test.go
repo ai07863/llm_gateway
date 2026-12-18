@@ -90,6 +90,47 @@ func TestLoadAddsDashscopeProvider(t *testing.T) {
 	}
 }
 
+func TestLoadAddsCockpitProvider(t *testing.T) {
+	dir := t.TempDir()
+	writeDotEnv(t, dir, "COCKPIT_API_KEY=agt-test\nCOCKPIT_MODELS=gpt-6.3-astra,gpt-6.2-sol\nSTREAM_FIRST_FRAME_TIMEOUT=180s\n")
+	clearEnv(t, "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY",
+		"COCKPIT_API_KEY", "COCKPIT_BASE_URL", "COCKPIT_MODEL", "COCKPIT_MODELS",
+		"COCKPIT_SKIP_BREAKER", "STREAM_FIRST_FRAME_TIMEOUT")
+	chdir(t, dir)
+
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	var got *ProviderConfig
+	for i := range s.Providers {
+		if s.Providers[i].Name == "cockpit" {
+			got = &s.Providers[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("want cockpit provider from .env, got %+v", s.Providers)
+	}
+	if got.BaseURL != "http://127.0.0.1:50063/v1" {
+		t.Fatalf("want cockpit local base url, got %q", got.BaseURL)
+	}
+	if got.Model != "gpt-6.3-astra" {
+		t.Fatalf("want default model gpt-6.3-astra, got %q", got.Model)
+	}
+	if got.APIKey != "agt-test" {
+		t.Fatalf("want key from .env, got %q", got.APIKey)
+	}
+	if len(got.Models) != 2 || got.Models[1] != "gpt-6.2-sol" {
+		t.Fatalf("want extra cockpit models, got %+v", got.Models)
+	}
+	if !got.Subscription || !got.AnyModel || !got.SkipBreaker {
+		t.Fatalf("cockpit must be subscription catch-all with SkipBreaker: %+v", *got)
+	}
+	if got.HeaderTimeout != 180*time.Second {
+		t.Fatalf("want HeaderTimeout 180s, got %v", got.HeaderTimeout)
+	}
+}
+
 func TestLoadEnvTakesPrecedenceOverDotEnv(t *testing.T) {
 	dir := t.TempDir()
 	writeDotEnv(t, dir, "GATEWAY_TOKEN=from-dotenv\n")

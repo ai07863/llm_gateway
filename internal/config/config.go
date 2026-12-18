@@ -43,6 +43,13 @@ type ProviderConfig struct {
 	AuthWriteback bool
 	RefreshURL    string
 	ClientID      string
+	// HeaderTimeout bounds upstream response-header wait for OpenAI-compatible
+	// providers. Non-positive values keep the default 30s transport timeout.
+	HeaderTimeout time.Duration
+	// SkipBreaker bypasses the gateway circuit breaker for local aggregators
+	// (such as Cockpit) that already pool multiple accounts and cool down
+	// individual credentials internally.
+	SkipBreaker bool
 }
 
 // ModelList returns every routable model, always including the primary Model.
@@ -134,6 +141,22 @@ func Load() (Settings, error) {
 			EmbedModel: os.Getenv("DASHSCOPE_EMBED_MODEL"),
 		})
 	}
+	// Cockpit Tools API Service: a local OpenAI-compatible gateway that pools
+	// multiple ChatGPT accounts and rotates them on quota exhaustion. Using it
+	// here keeps token refresh in Cockpit (the gateway no longer reads
+	// ~/.codex/auth.json directly).
+	if key := os.Getenv("COCKPIT_API_KEY"); key != "" {
+		model := getenv("COCKPIT_MODEL", "gpt-6.3-astra")
+		skipBreaker := true
+		if os.Getenv("COCKPIT_SKIP_BREAKER") != "" {
+			skipBreaker = getbool("COCKPIT_SKIP_BREAKER")
+		}
+		s.Providers = append(s.Providers, ProviderConfig{
+			Name: "cockpit", BaseURL: getenv("COCKPIT_BASE_URL", "http://127.0.0.1:50063/v1"),
+			APIKey: key, Model: model, Models: modelList(model, "COCKPIT_MODELS"),
+			Subscription: true, AnyModel: true, SkipBreaker: skipBreaker,
+		})
+	}
 	// ChatGPT subscription backend: talks the Responses API with Codex's OAuth
 	// credentials instead of a pay-as-you-go API key. Enabled by an explicit
 	// token/file override, CHATGPT_ENABLED, or by the auth.json `codex login`
@@ -163,6 +186,11 @@ func Load() (Settings, error) {
 			RefreshURL:    os.Getenv("CHATGPT_REFRESH_URL"),
 			ClientID:      os.Getenv("CHATGPT_CLIENT_ID"),
 		})
+	}
+	for i := range s.Providers {
+		if s.Providers[i].HeaderTimeout <= 0 && s.StreamFirstFrameTimeout > 30*time.Second {
+			s.Providers[i].HeaderTimeout = s.StreamFirstFrameTimeout
+		}
 	}
 	return s, nil
 }

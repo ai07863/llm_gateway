@@ -24,16 +24,26 @@ type openAICompat struct {
 func NewOpenAICompat(cfg config.ProviderConfig) Provider {
 	// Clone http.DefaultTransport so we keep its pool tuning and honors
 	// HTTP(S)_PROXY via ProxyFromEnvironment, then bound header latency only.
+	headerTimeout := cfg.HeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = 30 * time.Second
+	}
+	clientTimeout := 60 * time.Second
+	if headerTimeout > clientTimeout {
+		clientTimeout = headerTimeout + 60*time.Second
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.ResponseHeaderTimeout = headerTimeout
 	return &openAICompat{
 		cfg:          cfg,
-		client:       &http.Client{Timeout: 60 * time.Second, Transport: tr},
+		client:       &http.Client{Timeout: clientTimeout, Transport: tr},
 		streamClient: &http.Client{Transport: tr.Clone()},
 	}
 }
 
 func (p *openAICompat) Name() string { return p.cfg.Name }
+
+func (p *openAICompat) SkipCircuitBreaker() bool { return p.cfg.SkipBreaker }
 
 type oaChatResponse struct {
 	Model   string `json:"model"`

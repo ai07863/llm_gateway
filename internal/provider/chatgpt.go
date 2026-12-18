@@ -131,9 +131,11 @@ func sanitizeInputItems(m map[string]json.RawMessage) {
 		return
 	}
 	changed := false
-	for i, item := range items {
+	kept := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(item, &obj); err != nil {
+			kept = append(kept, item)
 			continue
 		}
 		var typ string
@@ -143,6 +145,16 @@ func sanitizeInputItems(m map[string]json.RawMessage) {
 		itemChanged := false
 		switch typ {
 		case "reasoning":
+			// A reasoning item without encrypted_content cannot be replayed to
+			// the ChatGPT backend: with store=false nothing is persisted
+			// server-side, so the id resolves to nothing and the request fails
+			// with 404 "Item with id 'rs_...' not found". Such items carry no
+			// usable state (their plaintext content is emptied below and the
+			// backend ignores it anyway), so drop them instead.
+			if !hasEncryptedReasoning(obj) {
+				changed = true
+				continue
+			}
 			if c, ok := obj["content"]; ok && string(c) != "[]" && string(c) != "null" {
 				obj["content"] = json.RawMessage("[]")
 				itemChanged = true
@@ -157,22 +169,39 @@ func sanitizeInputItems(m map[string]json.RawMessage) {
 				}
 			}
 		}
-		if !itemChanged {
-			continue
+		if itemChanged {
+			nb, err := json.Marshal(obj)
+			if err != nil {
+				kept = append(kept, item)
+				continue
+			}
+			item = nb
+			changed = true
 		}
-		nb, err := json.Marshal(obj)
-		if err != nil {
-			continue
-		}
-		items[i] = nb
-		changed = true
+		kept = append(kept, item)
 	}
 	if !changed {
 		return
 	}
-	if nb, err := json.Marshal(items); err == nil {
+	if nb, err := json.Marshal(kept); err == nil {
 		m["input"] = nb
 	}
+}
+
+// hasEncryptedReasoning reports whether a reasoning item carries the opaque
+// encrypted_content blob the ChatGPT backend needs to replay it statelessly.
+// Items produced by other providers store null or omit the field entirely,
+// and those are unusable upstream.
+func hasEncryptedReasoning(obj map[string]json.RawMessage) bool {
+	raw, ok := obj["encrypted_content"]
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "\"\"", "{}":
+		return false
+	}
+	return true
 }
 
 // newRequest builds the upstream call, always as a stream because the backend

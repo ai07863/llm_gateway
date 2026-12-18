@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -77,7 +78,9 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 	}
 	result := ChatStreamResult{}
 	lastErr := error(nil)
+	breakerOpen := error(nil)
 	failures := make(map[string]int)
+	reportedFailure := make(map[string]bool)
 
 	for round := 0; round < maxAttempts(); round++ {
 		if ctx.Err() != nil {
@@ -91,9 +94,17 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 				return result, ctx.Err()
 			}
 			key := streamBreakerKey("chat", tgt)
-			permit, ok := r.breaker.acquire(key, time.Now())
-			if !ok {
-				continue
+			skipBreaker := tgt.skipBreaker()
+			var permit breakerPermit
+			if !skipBreaker {
+				var ok bool
+				permit, ok = r.breaker.acquire(key, time.Now())
+				if !ok {
+					if breakerOpen == nil {
+						breakerOpen = fmt.Errorf("provider %s circuit open for chat (model %s); retry shortly", tgt.Provider.Name(), tgt.Model)
+					}
+					continue
+				}
 			}
 			if failures[key] > 0 {
 				if err := waitRetry(ctx, failures[key]-1); err != nil {
@@ -111,6 +122,14 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 			ch, first, ok, err := r.firstChatFrame(attemptCtx, func(openCtx context.Context) (<-chan provider.StreamChunk, error) {
 				return tgt.Provider.ChatStream(openCtx, attemptReq)
 			})
+			finishFailure := func() {
+				if !reportedFailure[key] {
+					reportedFailure[key] = true
+					r.breaker.finish(permit, breakerFailure, time.Now())
+				} else {
+					r.breaker.finish(permit, breakerNeutral, time.Now())
+				}
+			}
 			if err != nil {
 				cancel()
 				result.Attempts = append(result.Attempts, StreamAttempt{Provider: tgt.Provider.Name(), Model: tgt.Model, Err: err})
@@ -127,7 +146,7 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 					return result, err
 				}
 				failures[key]++
-				r.breaker.finish(permit, breakerFailure, time.Now())
+				finishFailure()
 				lastErr = err
 				continue
 			}
@@ -137,7 +156,7 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 				err := io.ErrUnexpectedEOF
 				result.Attempts = append(result.Attempts, StreamAttempt{Provider: tgt.Provider.Name(), Model: tgt.Model, Err: err})
 				failures[key]++
-				r.breaker.finish(permit, breakerFailure, time.Now())
+				finishFailure()
 				lastErr = err
 				continue
 			}
@@ -150,7 +169,11 @@ func (r *StreamRouter) ChatStream(ctx context.Context, targets []Target, req pro
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("all streaming providers are temporarily unavailable")
+		if breakerOpen != nil {
+			lastErr = breakerOpen
+		} else {
+			lastErr = errors.New("all streaming providers are temporarily unavailable")
+		}
 	}
 	return result, lastErr
 }
@@ -161,7 +184,9 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 	}
 	result := ResponsesStreamResult{}
 	lastErr := error(nil)
+	breakerOpen := error(nil)
 	failures := make(map[string]int)
+	reportedFailure := make(map[string]bool)
 
 	for round := 0; round < maxAttempts(); round++ {
 		if ctx.Err() != nil {
@@ -179,9 +204,17 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 				continue
 			}
 			key := streamBreakerKey("responses", tgt)
-			permit, ok := r.breaker.acquire(key, time.Now())
-			if !ok {
-				continue
+			skipBreaker := tgt.skipBreaker()
+			var permit breakerPermit
+			if !skipBreaker {
+				var ok bool
+				permit, ok = r.breaker.acquire(key, time.Now())
+				if !ok {
+					if breakerOpen == nil {
+						breakerOpen = fmt.Errorf("provider %s circuit open for responses (model %s); retry shortly", tgt.Provider.Name(), tgt.Model)
+					}
+					continue
+				}
 			}
 			if failures[key] > 0 {
 				if err := waitRetry(ctx, failures[key]-1); err != nil {
@@ -196,6 +229,14 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 			ch, first, ok, err := r.firstResponsesFrame(attemptCtx, func(openCtx context.Context) (<-chan provider.ResponsesChunk, error) {
 				return rp.ResponsesStream(openCtx, attemptReq)
 			})
+			finishFailure := func() {
+				if !reportedFailure[key] {
+					reportedFailure[key] = true
+					r.breaker.finish(permit, breakerFailure, time.Now())
+				} else {
+					r.breaker.finish(permit, breakerNeutral, time.Now())
+				}
+			}
 			if err != nil {
 				cancel()
 				result.Attempts = append(result.Attempts, StreamAttempt{Provider: tgt.Provider.Name(), Model: tgt.Model, Err: err})
@@ -212,7 +253,7 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 					return result, err
 				}
 				failures[key]++
-				r.breaker.finish(permit, breakerFailure, time.Now())
+				finishFailure()
 				lastErr = err
 				continue
 			}
@@ -222,7 +263,7 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 				err := io.ErrUnexpectedEOF
 				result.Attempts = append(result.Attempts, StreamAttempt{Provider: tgt.Provider.Name(), Model: tgt.Model, Err: err})
 				failures[key]++
-				r.breaker.finish(permit, breakerFailure, time.Now())
+				finishFailure()
 				lastErr = err
 				continue
 			}
@@ -235,13 +276,30 @@ func (r *StreamRouter) ResponsesStream(ctx context.Context, targets []Target, re
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("no streaming provider supports the responses API")
+		if breakerOpen != nil {
+			lastErr = breakerOpen
+		} else {
+			lastErr = errors.New("no streaming provider supports the responses API")
+		}
 	}
 	return result, lastErr
 }
 
+// streamBreakerKey scopes a circuit to one provider AND one model. A single
+// model failing (quota, model-specific upstream error) must not open the
+// circuit for every other model served by the same provider.
 func streamBreakerKey(protocol string, tgt Target) string {
-	return protocol + ":" + tgt.Provider.Name()
+	if tgt.Model == "" {
+		return protocol + ":" + tgt.Provider.Name()
+	}
+	return protocol + ":" + tgt.Provider.Name() + ":" + tgt.Model
+}
+
+func (t Target) skipBreaker() bool {
+	if p, ok := t.Provider.(interface{ SkipCircuitBreaker() bool }); ok {
+		return p.SkipCircuitBreaker()
+	}
+	return false
 }
 
 func maxAttempts() int {

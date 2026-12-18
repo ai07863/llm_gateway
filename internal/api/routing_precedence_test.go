@@ -135,3 +135,38 @@ func TestUnknownModelPrefersSubscriptionCatchAllOverFirstProvider(t *testing.T) 
 		t.Fatalf("unknown slug routed wrong: sub=%d paid=%d", subCalls, paidCalls)
 	}
 }
+
+func TestSubscriptionModelNeverFallsBackToPaidProvider(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var paidCalls, subCalls int
+	paid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paidCalls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseFrames(`{"type":"response.completed","response":{"id":"resp_p","model":"deepseek-v4-pro","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
+	}))
+	defer paid.Close()
+
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		subCalls++
+		http.Error(w, "upstream down", http.StatusBadGateway)
+	}))
+	defer sub.Close()
+
+	r := NewRouter(config.Settings{
+		GatewayToken: "tok",
+		DBPath:       "file:route_no_fallback?mode=memory&cache=shared",
+		Providers: []config.ProviderConfig{
+			{Name: "openai", BaseURL: paid.URL, APIKey: "k", Model: "deepseek-v4-pro", Models: []string{"deepseek-v4-pro"}},
+			{Name: "cockpit", BaseURL: sub.URL, APIKey: "agt", Model: "gpt-6.3-astra", Models: []string{"gpt-6.3-astra"},
+				Subscription: true, AnyModel: true, SkipBreaker: true},
+		},
+	})
+	w := postJSON(t, r, "/v1/responses", `{"model":"gpt-6.3-astra","input":"hi","stream":true}`)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("want 502 when subscription fails, got %d; body=%q", w.Code, w.Body.String())
+	}
+	if subCalls == 0 || paidCalls != 0 {
+		t.Fatalf("subscription model must never fall back to paid provider: sub=%d paid=%d", subCalls, paidCalls)
+	}
+}
