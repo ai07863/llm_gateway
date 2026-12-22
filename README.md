@@ -15,10 +15,12 @@
 
 ## 功能特性
 
+- **[Cockpit 自动切号](#cockpit-自动切号)**：Codex 始终连接同一个网关。当前 ChatGPT 账号额度用尽时，Cockpit 可切到池中其他可用账号，无需在客户端手动换号。
+- **[调用 WorkBuddy 账号额度](#调用-workbuddy-账号额度)**：通过外部 WorkBuddy2API-Hub 接入，多个项目共用网关地址，由 Hub 选择账号并管理配额轮转。
 - **OpenAI 兼容 API**：`POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`GET /v1/models`。
 - **Responses API 透传**：`POST /v1/responses` 支持非流式与 SSE 流式、工具调用和上游 4xx 原样透传；可直接作为 Codex 0.166 的 `wire_api = "responses"` 后端。
-- **多 provider 转发 + 故障转移**：主 provider 遇到**可重试错误**（网络 / 超时 / 5xx / 429）时，先在**同一 provider** 上做指数退避重试（默认 3 次），仍失败才切换到备用 provider；备用 provider 使用**其自身配置的模型**；**不可重试错误**（其它 4xx）直接返回，不切换；全部失败返回 `502`。
-- **流式故障转移与首帧保护**：SSE 请求只有在**首帧提交前**才会切换 provider，首帧一旦转发就不再重放，避免客户端收到重复内容。从发起上游请求到收到首个可用 SSE 帧（含建立连接、等待响应头和首帧）超过 `STREAM_FIRST_FRAME_TIMEOUT`（默认 `30s`）会取消该上游并切到备用，上游直接空终态结束也会切换；首帧之后的长流不设总时长限制。所有流式尝试共享一个全局尝试预算，并按**协议 + provider** 隔离熔断：连续失败后冷却，冷却结束只放一个探针请求。
+- **多 provider 转发与故障转移**：非流式请求遇到网络错误、超时、5xx 等可重试错误时，先在同一 provider 上按指数退避重试（默认共尝试 3 次），仍失败才尝试备用 provider。不可重试的错误直接返回。**网关不会把订阅请求转给普通付费 provider**。
+- **流式故障转移与首帧保护**：SSE 请求在首帧超时（`STREAM_FIRST_FRAME_TIMEOUT`，默认 `30s`）或上游空回复时可切换到备用。首帧一旦转发，网关就不再重放请求，避免重复输出。流式熔断按**协议、provider 和模型**隔离，单个模型连续失败不影响同一上游的其他模型。
 - **成本 / Token 落库**：每次调用写入 SQLite，可通过 `/v1/admin/usage` 查询历史用量与当月成本。
 - **预算护栏**：当月花费接近上限时**降级**到便宜模型，超上限时**拒绝**（`429`）；降级只在存在**更便宜的、已配置的模型**时发生，否则保持原模型不变。
 - **降本缓存**：精确缓存（request hash）+ 语义缓存（embedding 余弦相似度）；命中会写入用量记录（`cache_hit=true`）并按**原模型价格**计算 `saved_cost`，`/v1/admin/usage` 返回 `month_saved`。
@@ -127,7 +129,7 @@ DASHSCOPE_EMBED_MODEL=text-embedding-v3
 
 如需 DeepSeek / OpenAI，另填 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 即可（见 `configs/.env.example`）。
 
-一个 provider 可以挂多个模型：用 `DASHSCOPE_MODELS` / `DEEPSEEK_MODELS` / `OPENAI_MODELS`（逗号分隔）追加，主模型自动包含。追加的模型会出现在 `/v1/models`，请求时按所属 provider 路由；未登记的模型仍会落到第一个 provider（兼容旧行为）。
+一个 provider 可以挂多个模型。用 `DASHSCOPE_MODELS` / `DEEPSEEK_MODELS` / `OPENAI_MODELS`（逗号分隔）追加，主模型自动包含。登记的模型会出现在 `/v1/models`。对于未登记的模型，`/v1/responses` 优先交给已挂载的订阅后端，未挂载时使用首个普通 provider 的默认模型。建议给不同上游登记不同的模型名。
 
 ```dotenv
 DASHSCOPE_MODELS=deepseek-v4.1-flash,deepseek-v4.1-flash-1017
@@ -194,6 +196,7 @@ curl -N http://localhost:8080/v1/chat/completions \
 | POST | `/v1/embeddings` | 文本向量化（`input` 可以是字符串或字符串数组） |
 | GET | `/v1/models` | 列出已配置的模型 |
 | GET | `/v1/admin/usage` | 用量查询：当月成本 `month_cost`、当月节省 `month_saved` + 最近记录 `records` |
+| GET | `/v1/admin/summary` | 月度用量、预算状态和直连 ChatGPT 最近返回的订阅额度（`codex_quota`） |
 | GET | `/v1/admin/pricing` | 查看当前价格表（`source` / `last_refresh` / `models`） |
 | GET | `/metrics` | Prometheus 指标（需 `Authorization: Bearer <token>`） |
 | GET | `/` | 极简用量看板页 |
@@ -249,8 +252,8 @@ scrape_configs:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/admin/breakers` | 查看每个协议/provider 的熔断状态：失败数、阈值、是否打开、是否正在探测、下次探测时间与剩余秒数 |
-| POST | `/v1/admin/breakers/reset` | 手动复位熔断器，body 可传 `{"protocol":"chat","provider":"primary"}` 过滤 |
+| GET | `/v1/admin/breakers` | 按协议、provider 和模型查看失败数、阈值、熔断状态和下次探测时间 |
+| POST | `/v1/admin/breakers/reset` | 传 `{"protocol":"chat","provider":"primary"}` 复位该上游的所有 Chat 模型，或用 `"provider":"primary:模型名"` 限定一个模型 |
 
 ```bash
 curl http://localhost:8080/v1/admin/breakers -H "Authorization: Bearer change-me"
@@ -261,7 +264,9 @@ curl -X POST http://localhost:8080/v1/admin/breakers/reset \
   -d '{"protocol":"chat","provider":"primary"}'
 ```
 
-筛选字段可以只传一个，也可以留空。**body 为空或字段全空会复位所有熔断器**，会把全部冷却中的上游立刻重新放流量，调用前先确认上游已经恢复。复位会清除冷却和探针状态，并让复位前已发出的请求结果失效，避免迟到失败把刚复位的熔断器再次打开。
+同一请求在首帧前多次重试失败，对同一个熔断器只计一次失败。连续失败触发冷却，冷却结束后只放行一个探测请求。
+
+复位时可以只传一个筛选字段。**body 为空或字段全空会复位所有熔断器**，会把全部冷却中的上游立刻重新放流量，调用前先确认上游已经恢复。复位会清除冷却和探针状态，并让复位前已发出的请求结果失效，避免迟到失败把刚复位的熔断器再次打开。
 
 ### 缓存行为
 
@@ -353,6 +358,46 @@ Codex 0.166 可以直接使用 Responses 协议：在 `~/.codex/config.toml` 中
 
 接入后，你的多个 AI 项目都只需指向这一个网关，无需各自保存 provider 的 key；成本、预算、缓存与故障转移都由网关统一处理。
 
+## 多账号与订阅额度
+
+客户端的 `base_url` 指向网关，`api_key` 填网关的 `GATEWAY_TOKEN`。下列示例假设网关与账号管理工具在同一台主机上运行。请按实际配置替换端口和模型名，服务密钥只填在网关侧。
+
+### Cockpit 自动切号
+
+1. 在 [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) 的「Codex → API 服务」中添加多个有权使用目标模型的 ChatGPT 账号，启动服务，确认服务密钥的轮转范围包含这些账号。
+2. 在网关的 `.env` 中填写 Cockpit API 服务提供的密钥和地址。用 `COCKPIT_MODEL` 指定主模型，其他模型用 `COCKPIT_MODELS` 追加。
+
+   ```dotenv
+   COCKPIT_API_KEY=<Cockpit 服务密钥>
+   COCKPIT_BASE_URL=http://127.0.0.1:50063/v1
+   COCKPIT_MODEL=gpt-6.3-astra
+   COCKPIT_MODELS=gpt-6.2-sol
+   ```
+
+3. 用 `go run ./cmd/server` 启动网关，在 Codex 中设置 `wire_api = "responses"`，选择上面登记的模型。Windows 的 `start.cmd` 预检查会漏掉仅配置 Cockpit 且没有本地 Codex 登录态的情况。
+
+例如，Codex 始终向网关的 `/v1/responses` 请求同一个模型。当账号 A 的额度用尽，Cockpit 可以让账号 B 接手后续请求。账号选择、冷却和续期都由 Cockpit 管理。若没有可用账号，请求仍可能失败，已经开始输出的流也不会自动重放。
+
+网关将 `cockpit` 作为订阅后端，记录 token 数，按 0 成本记账，不受月度预算降级或拦截。若只想使用订阅额度，请将 Cockpit 的轮转范围限定为订阅账号。默认 `COCKPIT_SKIP_BREAKER=true`，由 Cockpit 单独处理故障账号，避免整个账号池被网关熔断。若同时挂载了直连 ChatGPT，请将希望优先走 Cockpit 的模型显式列在上面的配置里。
+
+### 调用 WorkBuddy 账号额度
+
+在 [WorkBuddy2API-Hub](https://github.com/niyouqianma/workbuddy2api-hub) 中添加已授权的 WorkBuddy 账号，从 Hub 的 `GET /v1/models` 选择模型。网关可复用普通 OpenAI 兼容配置来转发请求。
+
+```dotenv
+OPENAI_BASE_URL=http://127.0.0.1:8788/v1
+OPENAI_API_KEY=<Hub 服务密钥>
+OPENAI_MODEL=<Hub 返回的模型 ID>
+```
+
+客户端可以通过网关的 `/v1/chat/completions` 或 `/v1/responses` 请求该模型。Hub 根据可用额度和调度策略选择账号，多个账号可用时可自动轮换。各账号的剩余额度和实际扣减请在 Hub 或 WorkBuddy 中查看。
+
+**这会替换原有的 `openai` 上游**，网关仍按普通 provider 执行预算和故障转移规则。如果还配置了其他普通 provider，Hub 遇到可重试错误时，请求可能转到付费 API。若只想消耗 WorkBuddy 额度，可将 Hub 的可用账号限定为 WorkBuddy 账号，并使用仅配置该 Hub 的网关实例。
+
+### 确认实际走了哪个上游
+
+`GET /healthz` 可查看已挂载的后端。发起一次成功且未命中缓存的请求后，用网关令牌查询 `GET /v1/admin/usage`，检查对应记录的 `provider`。Cockpit 显示为 `cockpit`，上述 Hub 配置显示为 `openai`，直连 ChatGPT 显示为 `chatgpt`。具体使用了池中的哪个账号，请在相应工具中确认。
+
 ## ChatGPT 订阅后端（自用）
 
 除了按 token 计费的 API key provider，网关还能挂一个 **ChatGPT 订阅**后端：用 `codex login` 得到的
@@ -377,8 +422,11 @@ curl http://localhost:8090/healthz
 ```
 
 `start.cmd` 也会直接打印 `ChatGPT 订阅: 已检测到登录态 (...)` 或提示还没登录。
-带 token 再查 `/v1/models`，看到 `gpt-5-codex` 即说明订阅后端已就绪；它只是展示名，
-Codex 发任意 slug 都会路由给订阅后端。
+带 token 再查 `/v1/models`，可以看到登记的模型名（默认为 `gpt-5-codex`）。实际可用性以请求结果为准。
+
+使用本地登录文件时，已挂载的 `chatgpt` 后端会在后续请求中识别 Codex 切换后的账号，无需重启网关。直连方式只跟随当前登录态，需要按额度自动轮换多个账号时可使用 [Cockpit](#cockpit-自动切号)。
+
+网关看板的“Codex 订阅剩余额度”展示直连请求最近返回的剩余百分比和重置时间。该数据来自上游响应，不汇总 Cockpit 或 WorkBuddy 的账号池余额。
 
 ```dotenv
 CHATGPT_ENABLED=true            # 可选：强制启用（还没登录时也能先把 provider 挂上）
